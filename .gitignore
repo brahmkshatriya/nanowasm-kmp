@@ -1,0 +1,14 @@
+.gradle/
+.idea/
+.kotlin/
+**/build/
+local.properties
+.ci-prebuilt/
+release/
+gradle-plugin/src/main/resources/wasm-type-pruner/bin/
+
+# Local tool/runtime outputs
+kotlin-js-store/
+hs_err_pid*.log
+*.hprof
+core.*

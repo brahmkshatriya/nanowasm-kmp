@@ -1,0 +1,1 @@
+linkerOpts = -lbcrypt -lws2_32 -lm

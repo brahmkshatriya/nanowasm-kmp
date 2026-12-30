@@ -1,0 +1,99 @@
+package dev.brahmkshatriya.nanowasm.extension
+
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+
+/** Guest façade over one host-owned resource registered in `NanoWasmHostResourceRegistry`. */
+class ExtensionHostResource(
+    val handle: Long,
+) {
+    private var released: Boolean = false
+
+    suspend fun invoke(operation: Int, payload: ByteArray = ByteArray(0)): ByteArray {
+        check(!released) { "host resource has been released" }
+        val response = ExtensionHttp.request(
+            ExtensionHttpRequest(
+                method = HOST_RESOURCE_INVOKE,
+                url = HOST_RESOURCE_SERVICE_URL,
+                headers = listOf(
+                    ExtensionHttpHeader(HOST_RESOURCE_HANDLE_HEADER, handle.toString()),
+                    ExtensionHttpHeader(HOST_RESOURCE_OPERATION_HEADER, operation.toString()),
+                ),
+                body = payload,
+            ),
+        )
+        check(response.statusCode == 200) {
+            "Host resource invocation failed with HTTP ${response.statusCode}"
+        }
+        return response.body
+    }
+
+    /** Releases the host-side entry. Safe to call repeatedly. */
+    suspend fun release() {
+        if (released) return
+        val response = ExtensionHttp.request(
+            ExtensionHttpRequest(
+                method = HOST_RESOURCE_INVOKE,
+                url = HOST_RESOURCE_SERVICE_URL,
+                headers = listOf(
+                    ExtensionHttpHeader(HOST_RESOURCE_HANDLE_HEADER, handle.toString()),
+                    ExtensionHttpHeader(
+                        HOST_RESOURCE_OPERATION_HEADER,
+                        NanoWasmRemoteResourceOperation.RELEASE.toString(),
+                    ),
+                ),
+            ),
+        )
+        check(response.statusCode == 204 || response.statusCode == 404) {
+            "Host resource release failed with HTTP ${response.statusCode}"
+        }
+        released = true
+    }
+}
+
+/** Guest façade for a host callback registered with `NanoWasmHostResourceRegistry.registerCallback`. */
+class ExtensionHostCallback(handle: Long) {
+    private val resource = ExtensionHostResource(handle)
+
+    suspend fun invoke(payload: ByteArray = ByteArray(0)): ByteArray =
+        resource.invoke(NanoWasmRemoteResourceOperation.CALL, payload)
+
+    suspend fun release(): Unit = resource.release()
+}
+
+/** Pull-stream façade for a host flow/resource registered with the standard NEXT operation. */
+class ExtensionHostStream(handle: Long) {
+    private val resource = ExtensionHostResource(handle)
+
+    suspend fun next(): ByteArray? {
+        val response = resource.invoke(NanoWasmRemoteResourceOperation.NEXT)
+        require(response.isNotEmpty()) { "invalid host stream response" }
+        return when (response[0].toInt()) {
+            0 -> {
+                require(response.size == 1) { "trailing bytes after host stream end marker" }
+                null
+            }
+            1 -> response.copyOfRange(1, response.size)
+            else -> error("invalid host stream state: ${response[0].toInt()}")
+        }
+    }
+
+    /** Collection cancellation releases the host resource and cancels its producer. */
+    fun asFlow(): Flow<ByteArray> = flow {
+        try {
+            while (true) {
+                val item = next() ?: break
+                emit(item)
+            }
+        } finally {
+            release()
+        }
+    }
+
+    suspend fun release(): Unit = resource.release()
+}
+
+private const val HOST_RESOURCE_SERVICE_URL: String = "nanowasm://host-resource"
+private const val HOST_RESOURCE_INVOKE: String = "RESOURCE_INVOKE"
+private const val HOST_RESOURCE_HANDLE_HEADER: String = "X-NanoWasm-Host-Resource-Handle"
+private const val HOST_RESOURCE_OPERATION_HEADER: String = "X-NanoWasm-Host-Resource-Operation"
