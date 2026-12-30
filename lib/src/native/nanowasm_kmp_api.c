@@ -613,7 +613,7 @@ nanowasm_kmp_func_i32_2_future_t *nanowasm_kmp_func_i32_2_call_async_start(
         nw_cond_wait(inst->async_cond, inst->async_mu);
     }
     inst->pending_future = fut;
-    nw_cond_signal(inst->async_cond);
+    nw_cond_broadcast(inst->async_cond);
     nw_mutex_unlock(inst->async_mu);
     return fut;
 }
@@ -626,6 +626,37 @@ int nanowasm_kmp_func_i32_2_call_async_poll(
     if (error_out) *error_out = NULL;
     if (!future) { set_err(error_out, "future is null"); return -1; }
     int st = atomic_load_explicit(&future->status, memory_order_acquire);
+    if (st == 0) return 0;
+    if (st > 0) {
+        if (result_out) *result_out = future->result;
+        return 1;
+    }
+    if (error_out) {
+        *error_out = future->error;
+        future->error = NULL;
+    }
+    return -1;
+}
+
+int nanowasm_kmp_func_i32_2_call_async_wait(
+    nanowasm_kmp_func_i32_2_future_t *future,
+    int32_t timeout_ms,
+    int32_t *result_out,
+    char **error_out
+) {
+    if (error_out) *error_out = NULL;
+    if (!future) { set_err(error_out, "future is null"); return -1; }
+    int st = atomic_load_explicit(&future->status, memory_order_acquire);
+    if (st == 0 && timeout_ms > 0 && future->inst) {
+        nanowasm_kmp_instance_t *inst = future->inst;
+        nw_mutex_lock(inst->async_mu);
+        st = atomic_load_explicit(&future->status, memory_order_acquire);
+        if (st == 0) {
+            nw_cond_timedwait_ms(inst->async_cond, inst->async_mu, (uint32_t)timeout_ms);
+            st = atomic_load_explicit(&future->status, memory_order_acquire);
+        }
+        nw_mutex_unlock(inst->async_mu);
+    }
     if (st == 0) return 0;
     if (st > 0) {
         if (result_out) *result_out = future->result;

@@ -5,12 +5,12 @@ import dev.brahmkshatriya.nanowasm.internal.JniHttpHandlerBridge
 import dev.brahmkshatriya.nanowasm.internal.NativeNanoWasm
 import dev.brahmkshatriya.nanowasm.internal.toBits
 import dev.brahmkshatriya.nanowasm.internal.toWasmValue
-import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeSource
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.yield
 
 internal actual fun createPlatformNanoWasmModule(
     wasm: ByteArray,
@@ -240,43 +240,51 @@ private class JniNanoWasmI32Function(
             NativeNanoWasm.nativeCallResolvedI32AsyncStart(current, first, second)
         }
         check(future != 0L) { "failed to create NanoWasm async call" }
-        var completed = false
-        try {
-            while (true) {
-                val value = NativeNanoWasm.nativeCallResolvedI32AsyncPoll(future)
-                if (value != NativeNanoWasm.ASYNC_PENDING) {
-                    completed = true
-                    return value.toInt()
-                }
-                try {
-                    httpBridge?.awaitProgress() ?: yield()
-                } catch (preempted: NanoWasmCooperativeCancelException) {
-                    completed = drainFutureCooperatively(future)
-                    throw preempted
-                }
-            }
+        return try {
+            val immediate = NativeNanoWasm.nativeCallResolvedI32AsyncPoll(future)
+            if (immediate != NativeNanoWasm.ASYNC_PENDING) immediate.toInt() else awaitFutureResult(future)
+        } catch (preempted: NanoWasmCooperativeCancelException) {
+            if (!drainFutureCooperatively(future)) httpBridge?.cancelAll()
+            throw preempted
+        } catch (failure: Throwable) {
+            httpBridge?.cancelAll()
+            throw failure
         } finally {
-            try {
-                if (!completed) httpBridge?.cancelAll()
-            } finally {
-                NativeNanoWasm.nativeCallResolvedI32AsyncClose(future)
-            }
+            NativeNanoWasm.nativeCallResolvedI32AsyncClose(future)
         }
     }
 
-    private suspend fun drainFutureCooperatively(future: Long): Boolean = withContext(NonCancellable) {
-        val started = TimeSource.Monotonic.markNow()
-        while (started.elapsedNow().inWholeMilliseconds < COOPERATIVE_DRAIN_CAP_MS) {
-            val value = NativeNanoWasm.nativeCallResolvedI32AsyncPoll(future)
-            if (value != NativeNanoWasm.ASYNC_PENDING) return@withContext true
-            delay(1.milliseconds)
+    private suspend fun awaitFutureResult(future: Long): Int = withContext(Dispatchers.IO) {
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val value = NativeNanoWasm.nativeCallResolvedI32AsyncWait(future, ASYNC_WAIT_SLICE_MS)
+            if (value != NativeNanoWasm.ASYNC_PENDING) return@withContext value.toInt()
         }
+        @Suppress("UNREACHABLE_CODE")
+        0
+    }
+
+    private suspend fun drainFutureCooperatively(future: Long): Boolean = withContext(NonCancellable + Dispatchers.IO) {
+        val started = TimeSource.Monotonic.markNow()
+        while (true) {
+            val remaining = COOPERATIVE_DRAIN_CAP_MS - started.elapsedNow().inWholeMilliseconds
+            if (remaining <= 0L) return@withContext false
+            val sliceMs = remaining.coerceAtMost(ASYNC_WAIT_SLICE_MS.toLong()).toInt().coerceAtLeast(1)
+            val finished = try {
+                NativeNanoWasm.nativeCallResolvedI32AsyncWait(future, sliceMs) != NativeNanoWasm.ASYNC_PENDING
+            } catch (_: IllegalStateException) {
+                true
+            }
+            if (finished) return@withContext true
+        }
+        @Suppress("UNREACHABLE_CODE")
         false
     }
 
     override fun close() = handle.close(NativeNanoWasm::nativeFunctionClose)
 
     private companion object {
+        const val ASYNC_WAIT_SLICE_MS = 5
         const val COOPERATIVE_DRAIN_CAP_MS = 150L
     }
 }

@@ -272,6 +272,7 @@ jobs:
           export NANOWASM_MAVEN_REPOSITORY="$repository"
           ./gradlew --no-daemon --stacktrace --no-configuration-cache \
             "-PVERSION=$RELEASE_VERSION" \
+            -PnanowasmLinuxArm64Prebuilt=true \
             :lib:jvmTest \
             :lib:linuxX64Test \
             :lib:worker:linuxX64Test \

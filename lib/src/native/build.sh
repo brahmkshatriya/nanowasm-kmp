@@ -143,8 +143,10 @@ build_linux_x64() {
 }
 
 build_linux_arm64() {
-    compile_static_lib "$ROOT/lib/build/native/linuxArm64" \
-        "$(find_linux_arm64_tool gcc)" "$(find_linux_arm64_tool ar)" \
+    local cc ar
+    cc="$(find_linux_arm64_tool gcc)"
+    ar="$(find_linux_arm64_tool ar)"
+    compile_static_lib "$ROOT/lib/build/native/linuxArm64" "$cc" "$ar" \
         -std=c11 -O2 -fPIC -Wall -Wextra -Werror
 }
 
@@ -157,7 +159,7 @@ resolve_windows_toolchain() {
         WIN_AR="${NANOWASM_WINDOWS_AR:-$mingw/bin/ar.exe}"
         [[ -x "$WIN_CC" ]] || { echo "Kotlin/Native MinGW gcc not found: $WIN_CC" >&2; exit 1; }
         [[ -x "$WIN_AR" ]] || { echo "Kotlin/Native MinGW ar not found: $WIN_AR" >&2; exit 1; }
-        WIN_CFLAGS=(-std=c11 -O2 -D_WIN32_WINNT=0x0601 -Wall -Wextra -Werror)
+        WIN_CFLAGS=(-std=c11 -O2 -D_WIN32_WINNT=0x0601 -D__USE_MINGW_ANSI_STDIO=1 -Wall -Wextra -Werror)
     else
         local llvm
         llvm="$(find_konan_dependency 'llvm-*-x86_64-linux-essentials-*')"
@@ -166,7 +168,7 @@ resolve_windows_toolchain() {
         WIN_CFLAGS=(
             --target=x86_64-w64-windows-gnu --sysroot="$mingw"
             -isystem "$mingw/x86_64-w64-mingw32/include"
-            -std=c11 -O2 -D_WIN32_WINNT=0x0601 -Wall -Wextra -Werror
+            -std=c11 -O2 -D_WIN32_WINNT=0x0601 -D__USE_MINGW_ANSI_STDIO=1 -Wall -Wextra -Werror
         )
     fi
 }
@@ -277,9 +279,10 @@ build_jvm_linux_x64() {
 }
 
 build_jvm_linux_arm64() {
-    build_jvm_linux jvmLinuxArm64 \
-        "$(find_linux_arm64_tool gcc)" "$(find_linux_arm64_tool strip)" \
-        "-Wl,--gc-sections"
+    local cc strip_tool
+    cc="$(find_linux_arm64_tool gcc)"
+    strip_tool="$(find_linux_arm64_tool strip)"
+    build_jvm_linux jvmLinuxArm64 "$cc" "$strip_tool" "-Wl,--gc-sections"
 }
 
 pack_and_archive_worker_host() {
@@ -339,8 +342,10 @@ build_worker_linux_x64() {
 }
 
 build_worker_linux_arm64() {
-    build_worker_linux linuxArm64 build_linux_arm64 \
-        "$(find_linux_arm64_tool gcc)" "$(find_linux_arm64_tool ar)"
+    local cc ar
+    cc="$(find_linux_arm64_tool gcc)"
+    ar="$(find_linux_arm64_tool ar)"
+    build_worker_linux linuxArm64 build_linux_arm64 "$cc" "$ar"
 }
 
 build_worker_macos_arm64() {

@@ -893,6 +893,23 @@ Java_dev_brahmkshatriya_nanowasm_internal_NativeNanoWasm_nativeCallResolvedI32As
     return (jlong)res;
 }
 
+JNIEXPORT jlong JNICALL
+Java_dev_brahmkshatriya_nanowasm_internal_NativeNanoWasm_nativeCallResolvedI32AsyncWait(
+    JNIEnv *env, jclass cls, jlong futh, jint timeoutMs
+) {
+    (void)cls;
+    int32_t res = 0; char *err = NULL;
+    int st = nanowasm_kmp_func_i32_2_call_async_wait(
+        (nanowasm_kmp_func_i32_2_future_t *)(intptr_t)futh,
+        (int32_t)timeoutMs,
+        &res,
+        &err
+    );
+    if (st < 0) { jni_throw(env, err); nanowasm_kmp_string_free(err); return 0; }
+    if (st == 0) return INT64_MIN;
+    return (jlong)res;
+}
+
 JNIEXPORT void JNICALL
 Java_dev_brahmkshatriya_nanowasm_internal_NativeNanoWasm_nativeCallResolvedI32AsyncClose(
     JNIEnv *env, jclass cls, jlong futh

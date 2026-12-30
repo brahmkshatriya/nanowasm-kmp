@@ -245,6 +245,15 @@ int nanowasm_kmp_func_i32_2_call_async_poll(
     char **error_out
 );
 
+/* Blocks up to timeout_ms waiting for completion, waking immediately when done.
+ * Returns 0 while pending, 1 on success, and -1 on failure. */
+int nanowasm_kmp_func_i32_2_call_async_wait(
+    nanowasm_kmp_func_i32_2_future_t *future,
+    int32_t timeout_ms,
+    int32_t *result_out,
+    char **error_out
+);
+
 void nanowasm_kmp_func_i32_2_call_async_close(nanowasm_kmp_func_i32_2_future_t *future);
 void nanowasm_kmp_func_i32_2_close(nanowasm_kmp_func_i32_2_t *function);
 

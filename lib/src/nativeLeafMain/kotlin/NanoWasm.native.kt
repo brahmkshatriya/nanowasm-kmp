@@ -6,18 +6,19 @@ import dev.brahmkshatriya.nanowasm.cinterop.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeSource
-import kotlinx.coroutines.yield
 import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.COpaquePointer
 import kotlinx.cinterop.CPointer
@@ -210,6 +211,7 @@ private class NativeHandle<T : Any>(
     }
 }
 
+private const val ASYNC_WAIT_SLICE_MS = 5
 private const val COOPERATIVE_DRAIN_CAP_MS = 150L
 
 private class NativeNanoWasmModule(
@@ -477,38 +479,41 @@ private class NativeNanoWasmI32Function(
                 started
             }
         }
-        var completed = false
-        try {
-            while (true) {
-                val polled = pollFutureOnce(future)
-                if (polled != null) {
-                    completed = true
-                    return polled.getOrThrow()
-                }
-                try {
-                    httpBridge?.awaitProgress() ?: yield()
-                } catch (preempted: NanoWasmCooperativeCancelException) {
-                    completed = drainFutureCooperatively(future)
-                    throw preempted
-                }
-            }
+        return try {
+            pollFutureOnce(future)?.getOrThrow() ?: awaitFutureResult(future)
+        } catch (preempted: NanoWasmCooperativeCancelException) {
+            if (!drainFutureCooperatively(future)) httpBridge?.cancelAll()
+            throw preempted
+        } catch (failure: Throwable) {
+            httpBridge?.cancelAll()
+            throw failure
         } finally {
-            try {
-                if (!completed) httpBridge?.cancelAll()
-            } finally {
-                nanowasm_kmp_func_i32_2_call_async_close(future)
-            }
+            nanowasm_kmp_func_i32_2_call_async_close(future)
         }
     }
 
+    private suspend fun awaitFutureResult(future: CPointer<nanowasm_kmp_func_i32_2_future_t>): Int =
+        withContext(Dispatchers.IO) {
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val waited = waitFutureOnce(future, ASYNC_WAIT_SLICE_MS)
+                if (waited != null) return@withContext waited.getOrThrow()
+            }
+            @Suppress("UNREACHABLE_CODE")
+            0
+        }
+
     private suspend fun drainFutureCooperatively(
         future: CPointer<nanowasm_kmp_func_i32_2_future_t>,
-    ): Boolean = withContext(NonCancellable) {
+    ): Boolean = withContext(NonCancellable + Dispatchers.IO) {
         val started = TimeSource.Monotonic.markNow()
-        while (started.elapsedNow().inWholeMilliseconds < COOPERATIVE_DRAIN_CAP_MS) {
-            if (pollFutureOnce(future) != null) return@withContext true
-            delay(1.milliseconds)
+        while (true) {
+            val remaining = COOPERATIVE_DRAIN_CAP_MS - started.elapsedNow().inWholeMilliseconds
+            if (remaining <= 0L) return@withContext false
+            val sliceMs = remaining.coerceAtMost(ASYNC_WAIT_SLICE_MS.toLong()).toInt().coerceAtLeast(1)
+            if (waitFutureOnce(future, sliceMs) != null) return@withContext true
         }
+        @Suppress("UNREACHABLE_CODE")
         false
     }
 
@@ -517,6 +522,20 @@ private class NativeNanoWasmI32Function(
         val error = alloc<CPointerVar<ByteVar>>()
         error.value = null
         when (nanowasm_kmp_func_i32_2_call_async_poll(future, result.ptr, error.ptr)) {
+            1 -> Result.success(result.value)
+            0 -> null
+            else -> Result.failure(consumeNanoWasmError(error.value))
+        }
+    }
+
+    private fun waitFutureOnce(
+        future: CPointer<nanowasm_kmp_func_i32_2_future_t>,
+        timeoutMs: Int,
+    ): Result<Int>? = memScoped {
+        val result = alloc<IntVar>()
+        val error = alloc<CPointerVar<ByteVar>>()
+        error.value = null
+        when (nanowasm_kmp_func_i32_2_call_async_wait(future, timeoutMs, result.ptr, error.ptr)) {
             1 -> Result.success(result.value)
             0 -> null
             else -> Result.failure(consumeNanoWasmError(error.value))
@@ -774,32 +793,19 @@ private class NativeHttpBridge(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val opsLock = AtomicInt(0)
     private val unconsumedOps = mutableListOf<NativeHttpOperation>()
-    private val progressChannel = Channel<Unit>(Channel.CONFLATED)
     private val httpCompletionChannel = Channel<Unit>(Channel.CONFLATED)
 
     fun start(request: NanoWasmHttpRequest): NativeHttpOperation {
         val operation = NativeHttpOperation(scope, handler, request, maxHttpResponseBytes) {
-            progressChannel.trySend(Unit)
             httpCompletionChannel.trySend(Unit)
         }
         withOpsLock {
             unconsumedOps.add(operation)
         }
         if (operation.currentState() != 0) {
-            progressChannel.trySend(Unit)
             httpCompletionChannel.trySend(Unit)
         }
         return operation
-    }
-
-    suspend fun awaitProgress() {
-        if (progressChannel.tryReceive().isSuccess) return
-        val hasInFlight = withOpsLock { unconsumedOps.any { it.currentState() == 0 } }
-        if (!hasInFlight) {
-            yield()
-            return
-        }
-        withTimeoutOrNull(10.milliseconds) { progressChannel.receive() }
     }
 
     fun wakePendingHttp() {
@@ -836,7 +842,6 @@ private class NativeHttpBridge(
 
     fun close() {
         cancelAll()
-        progressChannel.close()
         httpCompletionChannel.close()
         scope.cancel()
     }

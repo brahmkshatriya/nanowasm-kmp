@@ -20,7 +20,6 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.time.Duration.Companion.milliseconds
-import kotlinx.coroutines.yield
 
 internal object NativeNanoWasm {
     const val ASYNC_PENDING: Long = Long.MIN_VALUE
@@ -164,6 +163,7 @@ internal object NativeNanoWasm {
     external fun nativeCallResolvedI32(functionHandle: Long, first: Int, second: Int): Int
     external fun nativeCallResolvedI32AsyncStart(functionHandle: Long, first: Int, second: Int): Long
     external fun nativeCallResolvedI32AsyncPoll(futureHandle: Long): Long
+    external fun nativeCallResolvedI32AsyncWait(futureHandle: Long, timeoutMs: Int): Long
     external fun nativeCallResolvedI32AsyncClose(futureHandle: Long)
     external fun nativeFunctionClose(functionHandle: Long)
     external fun nativeResolveFunction(
@@ -265,7 +265,6 @@ internal class JniHttpHandlerBridge(
     private val supervisorJob = SupervisorJob()
     private val scope = CoroutineScope(supervisorJob + Dispatchers.IO)
     private val unconsumedOperations = ConcurrentHashMap.newKeySet<JniHttpOperation>()
-    private val progressChannel = Channel<Unit>(Channel.CONFLATED)
     private val httpCompletionChannel = Channel<Unit>(Channel.CONFLATED)
 
     @Suppress("unused") // Called from JNI.
@@ -278,7 +277,6 @@ internal class JniHttpHandlerBridge(
             body = body,
             maxHttpResponseBytes = maxHttpResponseBytes,
             onCompleted = {
-                progressChannel.trySend(Unit)
                 httpCompletionChannel.trySend(Unit)
             },
             onDisposed = {
@@ -290,19 +288,9 @@ internal class JniHttpHandlerBridge(
         if (operation.isDisposed()) {
             unconsumedOperations.remove(operation)
         } else if (operation.pollStatus() != 0) {
-            progressChannel.trySend(Unit)
             httpCompletionChannel.trySend(Unit)
         }
         return operation
-    }
-
-    suspend fun awaitProgress() {
-        if (progressChannel.tryReceive().isSuccess) return
-        if (unconsumedOperations.none { it.pollStatus() == 0 }) {
-            yield()
-            return
-        }
-        withTimeoutOrNull(10.milliseconds) { progressChannel.receive() }
     }
 
     fun wakePendingHttp() {
@@ -335,7 +323,6 @@ internal class JniHttpHandlerBridge(
     @Suppress("unused") // Called from JNI.
     fun close() {
         cancelAll()
-        progressChannel.close()
         httpCompletionChannel.close()
         supervisorJob.cancel()
     }
