@@ -18,6 +18,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -25,9 +26,23 @@ import kotlinx.coroutines.yield
 import kotlin.concurrent.Volatile
 import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeSource
+
+/**
+ * Coroutine context element marking a long-lived pull/stream invocation (such as `backgroundEvents`)
+ * so the host skips the per-invocation wall-clock timeout while still enforcing per-step Wasm CPU
+ * execution limits.
+ */
+class NanoWasmUnboundedWaitContext : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<NanoWasmUnboundedWaitContext>
+}
+
+suspend fun <T> withNanoWasmUnboundedWait(block: suspend () -> T): T =
+    withContext(NanoWasmUnboundedWaitContext()) { block() }
 
 interface NanoWasmExtensionTransport {
     val supportsPersistentResources: Boolean get() = false
@@ -272,7 +287,7 @@ private class LocalNanoWasmExtensionTransport(
     }
 
     private suspend fun executeWithDeadline(block: suspend () -> ByteArray): ByteArray =
-        if (limits.maxExecutionMillis > 0) {
+        if (limits.maxExecutionMillis > 0 && currentCoroutineContext()[NanoWasmUnboundedWaitContext] == null) {
             executionDeadline.withDeadline(limits.maxExecutionMillis.milliseconds, block)
         } else {
             block()
@@ -348,6 +363,7 @@ private class MultiplexedExtensionSession private constructor(
     private val maxResultBytes: Int,
 ) {
     private val vmLock = Mutex()
+    private val concurrencyPermits = Semaphore(60)
     private val activeCalls = linkedMapOf<Int, CompletableDeferred<ByteArray>>()
     private val pumpScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val pumpWake = Channel<Unit>(Channel.CONFLATED)
@@ -360,6 +376,15 @@ private class MultiplexedExtensionSession private constructor(
     suspend fun invoke(methodId: Int, arguments: ByteArray): ByteArray {
         validateArgumentSize(arguments)
         currentCoroutineContext().ensureActive()
+        concurrencyPermits.acquire()
+        try {
+            return invokeWithPermit(methodId, arguments)
+        } finally {
+            concurrencyPermits.release()
+        }
+    }
+
+    private suspend fun invokeWithPermit(methodId: Int, arguments: ByteArray): ByteArray {
 
         val deferred = CompletableDeferred<ByteArray>()
         var callId = 0

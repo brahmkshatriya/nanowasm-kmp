@@ -25,6 +25,7 @@ internal const val WORKER_FRAME_DEADLINE_PAUSE: Byte = 16
 internal const val WORKER_FRAME_DEADLINE_RESUME: Byte = 17
 internal const val WORKER_FRAME_CANCEL: Byte = 18
 internal const val WORKER_FRAME_ZYGOTE_KILL: Byte = 19
+internal const val WORKER_FRAME_GUEST_INVOKE_UNBOUNDED: Byte = 20
 
 internal const val WORKER_MAX_FRAME_PAYLOAD_BYTES: Int = 64 * 1024 * 1024
 internal const val WORKER_MAX_ERROR_MESSAGE_CHARS: Int = 16 * 1024

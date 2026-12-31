@@ -13,6 +13,7 @@ import dev.brahmkshatriya.nanowasm.NanoWasmLoadedExtension
 import dev.brahmkshatriya.nanowasm.NanoWasmPermissionDeniedException
 import dev.brahmkshatriya.nanowasm.NanoWasmRuntime
 import dev.brahmkshatriya.nanowasm.NanoWasmTimeoutException
+import dev.brahmkshatriya.nanowasm.NanoWasmUnboundedWaitContext
 import dev.brahmkshatriya.nanowasm.loadNanoWasmExtensionWithTransport
 import dev.brahmkshatriya.nanowasm.worker.cinterop.*
 import kotlin.concurrent.atomics.AtomicInt
@@ -57,6 +58,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -624,6 +626,7 @@ private class ProcessNanoWasmExtensionTransport(
 ) : NanoWasmExtensionTransport {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val nextRequestId = AtomicInt(1)
+    private val concurrencyPermits = Semaphore(60)
     private val pendingLock = Mutex()
     private val pendingInvokes = mutableMapOf<Int, CompletableDeferred<ByteArray>>()
     private var disconnectCause: Throwable? = null
@@ -675,27 +678,37 @@ private class ProcessNanoWasmExtensionTransport(
         require(payload.size <= WORKER_MAX_FRAME_PAYLOAD_BYTES) {
             "extension invoke payload exceeds maximum IPC frame size: ${payload.size} > $WORKER_MAX_FRAME_PAYLOAD_BYTES"
         }
-        val reqId = nextRequestId.addAndFetch(1)
-        val deferred = CompletableDeferred<ByteArray>()
-        pendingLock.withLock {
-            disconnectCause?.let { throw it }
-            check(closed.load() == 0) { "NanoWasm worker '$extensionName' is closed" }
-            pendingInvokes[reqId] = deferred
-        }
+        concurrencyPermits.acquire()
         return try {
-            val sent = withContext(Dispatchers.IO) {
-                sendManagedFrameBlocking(conn, WORKER_FRAME_GUEST_INVOKE, reqId, payload)
+            val reqId = nextRequestId.addAndFetch(1)
+            val deferred = CompletableDeferred<ByteArray>()
+            pendingLock.withLock {
+                disconnectCause?.let { throw it }
+                check(closed.load() == 0) { "NanoWasm worker '$extensionName' is closed" }
+                pendingInvokes[reqId] = deferred
             }
-            if (!sent) {
-                val cause = withContext(NonCancellable) {
-                    pendingLock.withLock { pendingInvokes.remove(reqId); disconnectCause }
+            val frameType = if (coroutineContext[NanoWasmUnboundedWaitContext] != null) {
+                WORKER_FRAME_GUEST_INVOKE_UNBOUNDED
+            } else {
+                WORKER_FRAME_GUEST_INVOKE
+            }
+            try {
+                val sent = withContext(Dispatchers.IO) {
+                    sendManagedFrameBlocking(conn, frameType, reqId, payload)
                 }
-                throw cause ?: IllegalStateException("NanoWasm worker '$extensionName' disconnected while sending invoke")
+                if (!sent) {
+                    val cause = withContext(NonCancellable) {
+                        pendingLock.withLock { pendingInvokes.remove(reqId); disconnectCause }
+                    }
+                    throw cause ?: IllegalStateException("NanoWasm worker '$extensionName' disconnected while sending invoke")
+                }
+                deferred.await()
+            } catch (ce: CancellationException) {
+                cancelPendingInvoke(reqId)
+                throw ce
             }
-            deferred.await()
-        } catch (ce: CancellationException) {
-            cancelPendingInvoke(reqId)
-            throw ce
+        } finally {
+            concurrencyPermits.release()
         }
     }
 

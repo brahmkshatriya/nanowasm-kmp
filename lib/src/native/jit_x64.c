@@ -1096,7 +1096,7 @@ static void add_br_patch(CtrlBlock *b, size_t disp_off) {
 }
 
 static void push_ctrl(Jit *j, CtrlBlock b) {
-    if (j->ctrl_sp >= 512u) { j->err = 1; return; }
+    if (j->ctrl_sp >= 4096u) { j->err = 1; return; }
     if (j->ctrl_sp >= j->ctrl_cap) {
         uint32_t nc = j->ctrl_cap ? j->ctrl_cap * 2 : 32;
         CtrlBlock *nb = (CtrlBlock *)realloc(j->ctrl, nc * sizeof(CtrlBlock));

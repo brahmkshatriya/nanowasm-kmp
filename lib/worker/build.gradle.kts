@@ -10,7 +10,7 @@ plugins {
 group = property("GROUP").toString()
 version = providers.gradleProperty("VERSION")
     .orElse(providers.environmentVariable("NANOWASM_KMP_VERSION"))
-    .orElse("0.1.0")
+    .orElse("0.1.1")
     .get()
 
 val nanowasmBash = providers.environmentVariable("NANOWASM_BASH").orElse("bash")
@@ -88,6 +88,7 @@ kotlin {
             version = release(parts[0]) { minorApiLevel = parts[1] }
         }
         minSdk = 24
+        withHostTest {}
     }
     jvm()
     wasmJs {

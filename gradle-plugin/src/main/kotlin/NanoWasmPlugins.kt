@@ -33,7 +33,7 @@ import java.security.MessageDigest
 import javax.inject.Inject
 
 private val SDK_VERSION: String =
-    NanoWasmExtensionPlugin::class.java.`package`.implementationVersion ?: "0.1.0"
+    NanoWasmExtensionPlugin::class.java.`package`.implementationVersion ?: "0.1.1"
 private val GUEST_RUNTIME_COORDINATE: String
     get() = "dev.brahmkshatriya.nanowasm:guest-runtime:$SDK_VERSION"
 private const val SERIALIZATION_CBOR_COORDINATE: String =

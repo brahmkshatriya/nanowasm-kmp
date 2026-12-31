@@ -128,9 +128,36 @@ data class ExtensionHttpResponse(
     }
 }
 
-/** Coordinates up to 32 concurrent non-blocking guest HTTP requests per Wasm instance. */
+/** Coordinates concurrent non-blocking guest HTTP/host-resource requests per Wasm instance. */
 internal object ParallelHttpWakeups {
+    private const val MAX_IN_FLIGHT_SLOTS: Int = 56
     private val pending = mutableMapOf<Int, CancellableContinuation<Int>>()
+    private val slotWaiters = ArrayDeque<CancellableContinuation<Unit>>()
+    private var inFlightSlots: Int = 0
+
+    suspend fun acquireSlot() {
+        if (inFlightSlots < MAX_IN_FLIGHT_SLOTS) {
+            inFlightSlots++
+            return
+        }
+        suspendCancellableCoroutine<Unit> { continuation ->
+            slotWaiters.addLast(continuation)
+            continuation.invokeOnCancellation {
+                slotWaiters.remove(continuation)
+            }
+        }
+    }
+
+    fun releaseSlot() {
+        while (slotWaiters.isNotEmpty()) {
+            val next = slotWaiters.removeFirst()
+            if (next.isActive) {
+                next.resume(Unit) { _, _, _ -> }
+                return
+            }
+        }
+        if (inFlightSlots > 0) inFlightSlots--
+    }
 
     fun register(handle: Int, continuation: CancellableContinuation<Int>) {
         pending[handle] = continuation
@@ -161,10 +188,18 @@ internal object ParallelHttpWakeups {
     }
 
     fun cancelAll() {
+        val cause = CancellationException("extension call cancelled")
+        if (slotWaiters.isNotEmpty()) {
+            val waiters = slotWaiters.toList()
+            slotWaiters.clear()
+            for (waiter in waiters) {
+                if (waiter.isActive) waiter.cancel(cause)
+            }
+        }
+        inFlightSlots = 0
         if (pending.isEmpty()) return
         val snapshot = pending.entries.toList()
         pending.clear()
-        val cause = CancellationException("extension call cancelled")
         for (entry in snapshot) {
             if (entry.value.isActive) entry.value.cancel(cause)
             hostRequestClose(entry.key)
@@ -203,8 +238,15 @@ object ExtensionHttp {
                 }
             },
         )
-        val handle = hostRequestCreate(metadata.size, request.body.size)
-        check(handle >= 0) { "Host rejected HTTP request creation" }
+        ParallelHttpWakeups.acquireSlot()
+        val handle = try {
+            hostRequestCreate(metadata.size, request.body.size).also { created ->
+                check(created >= 0) { "Host rejected HTTP request creation" }
+            }
+        } catch (t: Throwable) {
+            ParallelHttpWakeups.releaseSlot()
+            throw t
+        }
         try {
             copyBytesToHost(metadata) { pointer, length ->
                 hostRequestMetadataCopy(handle, pointer, length)
@@ -217,6 +259,7 @@ object ExtensionHttp {
         } finally {
             ParallelHttpWakeups.unregister(handle)
             hostRequestClose(handle)
+            ParallelHttpWakeups.releaseSlot()
         }
     }
 

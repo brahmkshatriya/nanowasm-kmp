@@ -59,6 +59,7 @@ typedef int nw_sock_t;
 #define WORKER_FRAME_DEADLINE_RESUME   17
 #define WORKER_FRAME_CANCEL            18
 #define WORKER_FRAME_ZYGOTE_KILL       19
+#define WORKER_FRAME_GUEST_INVOKE_UNBOUNDED 20
 
 #define FRAME_HEADER_BYTES        9
 #define MAX_FRAME_PAYLOAD_BYTES   (64 * 1024 * 1024)
@@ -83,6 +84,7 @@ typedef struct job_node {
 
 typedef struct {
     int      active;
+    int      unbounded;
     int32_t  req_id;
     int32_t  call_id;
     uint64_t start_ms;
@@ -661,7 +663,7 @@ static void handle_init(worker_ctx_t *ctx, int32_t req_id, const uint8_t *pl, si
 
     NwLimits lim = {
         .max_memory_bytes = max_mem > 0 ? (uint64_t)max_mem : 128ULL * 1024 * 1024,
-        .max_gc_bytes = 64ULL * 1024 * 1024,
+        .max_gc_bytes = max_mem > 0 ? (uint64_t)max_mem : 128ULL * 1024 * 1024,
         .fuel = fuel > 0 ? (uint64_t)fuel : 0,
         .max_execution_millis = max_exec > 0 ? (uint64_t)max_exec : 0,
         .max_table_elements = max_table > 0 ? (uint64_t)max_table : 0,
@@ -831,7 +833,7 @@ static void mux_drain_completed(worker_ctx_t *ctx) {
     }
 }
 
-static void mux_start_invoke(worker_ctx_t *ctx, int32_t req_id, const uint8_t *pl, size_t len) {
+static void mux_start_invoke(worker_ctx_t *ctx, int32_t req_id, const uint8_t *pl, size_t len, int unbounded) {
     NwVM *vm = ctx->vm;
     if (!vm) {
         send_invoke_error(ctx, req_id, "IllegalStateException", "Worker not initialized", NULL);
@@ -888,6 +890,7 @@ static void mux_start_invoke(worker_ctx_t *ctx, int32_t req_id, const uint8_t *p
     } else {
         ctx->mux_slots[slot_idx] = (mux_slot_t){
             .active = 1,
+            .unbounded = unbounded,
             .req_id = req_id,
             .call_id = call_id,
             .start_ms = nw_monotonic_ms(),
@@ -919,7 +922,7 @@ static void mux_check_deadlines(worker_ctx_t *ctx, uint64_t now) {
     if (!vm || ctx->max_exec_ms <= 0 || ctx->mux_active_count == 0) return;
     if (atomic_load_explicit(&vm->deadline_paused, memory_order_acquire)) return;
     for (int i = 0; i < WORKER_MAX_MUX_CALLS; i++) {
-        if (!ctx->mux_slots[i].active) continue;
+        if (!ctx->mux_slots[i].active || ctx->mux_slots[i].unbounded) continue;
         uint64_t paused_delta = vm->deadline_paused_total_ms - ctx->mux_slots[i].paused_base_ms;
         if (now < ctx->mux_slots[i].start_ms + (uint64_t)ctx->max_exec_ms + paused_delta) continue;
         int32_t rid = ctx->mux_slots[i].req_id;
@@ -964,9 +967,10 @@ static void run_mux_exec_loop(worker_ctx_t *ctx) {
         while (batch) {
             job_node_t *job = batch;
             batch = job->next;
-            if (job->type == WORKER_FRAME_GUEST_INVOKE) {
+            if (job->type == WORKER_FRAME_GUEST_INVOKE || job->type == WORKER_FRAME_GUEST_INVOKE_UNBOUNDED) {
                 if (ctx->mux_active_count == 0) last_poll = nw_monotonic_ms();
-                mux_start_invoke(ctx, job->req_id, job->payload, job->payload_len);
+                mux_start_invoke(ctx, job->req_id, job->payload, job->payload_len,
+                    job->type == WORKER_FRAME_GUEST_INVOKE_UNBOUNDED);
                 trim_stage = (ctx->mux_active_count == 0) ? 1 : 0;
             } else if (job->type == WORKER_FRAME_CANCEL) {
                 mux_cancel_req(ctx, job->req_id);
@@ -1073,7 +1077,7 @@ static void exec_thread_fn(void *arg) {
         }
         if (ctx->shutting_down) { nw_mutex_unlock(ctx->state_mu); break; }
         job_node_t *job = pop_job_locked(ctx);
-        if (job->type == WORKER_FRAME_GUEST_INVOKE) {
+        if (job->type == WORKER_FRAME_GUEST_INVOKE || job->type == WORKER_FRAME_GUEST_INVOKE_UNBOUNDED) {
             ctx->active_invoke_req_id = job->req_id;
             ctx->active_invoke_cancelled = 0;
         }
@@ -1090,7 +1094,7 @@ static void exec_thread_fn(void *arg) {
             }
             continue;
         }
-        if (job->type == WORKER_FRAME_GUEST_INVOKE) {
+        if (job->type == WORKER_FRAME_GUEST_INVOKE || job->type == WORKER_FRAME_GUEST_INVOKE_UNBOUNDED) {
             handle_invoke(ctx, job->req_id, job->payload, job->payload_len);
             nw_mutex_lock(ctx->state_mu);
             ctx->active_invoke_req_id = 0;
@@ -1138,7 +1142,9 @@ static int run_worker(int port, const char *token, const char *runtime_dir) {
         uint8_t *pl = plen ? (uint8_t *)malloc(plen) : NULL;
         if (plen && (!pl || !read_exact(fd, pl, plen))) { free(pl); break; }
 
-        if (type == WORKER_FRAME_INIT || type == WORKER_FRAME_GUEST_INVOKE) {
+        if (type == WORKER_FRAME_INIT ||
+            type == WORKER_FRAME_GUEST_INVOKE ||
+            type == WORKER_FRAME_GUEST_INVOKE_UNBOUNDED) {
             job_node_t *n = (job_node_t *)calloc(1, sizeof(job_node_t));
             if (n) {
                 n->type = type; n->req_id = rid; n->payload = pl; n->payload_len = plen;

@@ -464,8 +464,10 @@ class NanoWasmExtensionCall(
     }
 
     private fun drainMuxReadyAndHttp() {
-        while (true) {
-            dispatcher.runReady()
+        var remainingBudget = MAX_READY_TASKS_PER_SLICE
+        while (remainingBudget > 0) {
+            remainingBudget = dispatcher.runReadyBounded(remainingBudget)
+            if (remainingBudget <= 0) break
             if (!ParallelHttpWakeups.drainCompleted()) break
         }
     }
@@ -603,6 +605,15 @@ class NanoWasmExtensionCall(
             while (ready.isNotEmpty()) ready.removeFirst().run()
         }
 
+        fun runReadyBounded(maxTasks: Int): Int {
+            var remaining = maxTasks
+            while (remaining > 0 && ready.isNotEmpty()) {
+                ready.removeFirst().run()
+                remaining--
+            }
+            return remaining
+        }
+
         fun advance(elapsedMillis: Int) {
             val safeElapsed = elapsedMillis.coerceAtLeast(0).toLong()
             virtualTimeMillis = addMillisSaturated(virtualTimeMillis, safeElapsed)
@@ -646,6 +657,7 @@ class NanoWasmExtensionCall(
         private const val IDLE: Int = -1
         private const val STAGED: Int = -2
         private const val MAX_CONCURRENT_MUX_CALLS: Int = 64
+        private const val MAX_READY_TASKS_PER_SLICE: Int = 32
         private const val MUX_BULK_WINDOW_BYTES: Int = 256 * 1024
     }
 }
