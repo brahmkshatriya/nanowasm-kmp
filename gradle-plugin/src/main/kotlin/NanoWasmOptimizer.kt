@@ -2,10 +2,68 @@ package dev.brahmkshatriya.nanowasm.gradle
 
 import org.gradle.api.GradleException
 import org.gradle.api.logging.Logger
+import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
+import java.io.EOFException
 import java.io.File
+import java.io.InputStream
+import java.io.RandomAccessFile
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption
+import java.security.DigestInputStream
+import java.security.MessageDigest
+import java.time.Duration
+import java.util.zip.GZIPInputStream
 
 private val WASM_MAGIC_HEADER = byteArrayOf(0, 97, 115, 109, 1, 0, 0, 0)
+internal const val DEFAULT_BINARYEN_VERSION: String = "133"
+private const val BINARYEN_RELEASE_BASE_URL: String =
+    "https://github.com/WebAssembly/binaryen/releases/download/version_$DEFAULT_BINARYEN_VERSION"
+private val BINARYEN_DOWNLOAD_LOCK = Any()
+
+private data class BinaryenHostSpec(
+    val platformTag: String,
+    val sha256: String,
+    val exeName: String,
+)
+
+private val BINARYEN_HOST_SPECS: Map<String, BinaryenHostSpec> = mapOf(
+    "linux-x86_64" to BinaryenHostSpec(
+        platformTag = "x86_64-linux",
+        sha256 = "2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489",
+        exeName = "wasm-opt",
+    ),
+    "linux-aarch64" to BinaryenHostSpec(
+        platformTag = "aarch64-linux",
+        sha256 = "89c07ea56faf38d0fbecf36ca8ec0721756716185f265b568e133d427f299bf8",
+        exeName = "wasm-opt",
+    ),
+    "macos-aarch64" to BinaryenHostSpec(
+        platformTag = "arm64-macos",
+        sha256 = "ad66da82ac13f163e424b1643f16c6dfcccc98b5966296b43e52d3cab04f84a8",
+        exeName = "wasm-opt",
+    ),
+    "macos-x86_64" to BinaryenHostSpec(
+        platformTag = "x86_64-macos",
+        sha256 = "13a9b90be775c6389ce3d1f879cb8627bea56708ba8c122983941d53a8199b95",
+        exeName = "wasm-opt",
+    ),
+    "windows-x86_64" to BinaryenHostSpec(
+        platformTag = "x86_64-windows",
+        sha256 = "17a2cbeac6b5693c5fbafab3838d3c65fd9c1eb38b05f5baec6c657e8c84995b",
+        exeName = "wasm-opt.exe",
+    ),
+    "windows-aarch64" to BinaryenHostSpec(
+        platformTag = "arm64-windows",
+        sha256 = "492a8e1847a0be1554bb9a7f384227981d60bc013aedc02d8ba1372c3943178c",
+        exeName = "wasm-opt.exe",
+    ),
+)
 
 /**
  * Safe open-world Binaryen `wasm-opt` flags matching the exact WasmGC/EH feature set emitted by
@@ -50,6 +108,9 @@ private val RUNTIME_WASM_OPT_FLAGS = listOf(
 internal fun findWasmOptExecutable(
     explicitPath: String?,
     gradleUserHome: File?,
+    offlineMode: Boolean = false,
+    autoDownload: Boolean = true,
+    logger: Logger? = null,
 ): File? {
     explicitPath?.trim()?.takeIf(String::isNotEmpty)?.let { raw ->
         val file = File(raw)
@@ -62,11 +123,16 @@ internal fun findWasmOptExecutable(
         "wasm-opt"
     }
 
-    val binaryenRoots = buildList {
-        gradleUserHome?.let { add(File(it, "binaryen")) }
-        System.getenv("GRADLE_USER_HOME")?.takeIf(String::isNotBlank)?.let { add(File(it, "binaryen")) }
-        System.getProperty("user.home")?.takeIf(String::isNotBlank)?.let { add(File(it, ".gradle/binaryen")) }
-    }.distinctBy { it.absolutePath }
+    val binaryenRoots = collectBinaryenRoots(gradleUserHome)
+    val pinnedDirName = "binaryen-version_$DEFAULT_BINARYEN_VERSION"
+    for (root in binaryenRoots) {
+        val pinned = File(root, "$pinnedDirName/bin/$exeName")
+        if (pinned.isFile && pinned.canExecute()) return pinned
+    }
+
+    if (autoDownload && !offlineMode) {
+        downloadPinnedBinaryenWasmOpt(gradleUserHome, logger)?.let { return it }
+    }
 
     for (root in binaryenRoots) {
         findNewestBinaryenWasmOpt(root, exeName)?.let { return it }
@@ -79,6 +145,374 @@ internal fun findWasmOptExecutable(
         if (candidate.isFile && candidate.canExecute()) return candidate
     }
     return null
+}
+
+private fun collectBinaryenRoots(gradleUserHome: File?): List<File> = buildList {
+    gradleUserHome?.let {
+        add(File(it, "caches/nanowasm/binaryen"))
+        add(File(it, "binaryen"))
+    }
+    System.getenv("GRADLE_USER_HOME")?.takeIf(String::isNotBlank)?.let { raw ->
+        val dir = File(raw)
+        add(File(dir, "caches/nanowasm/binaryen"))
+        add(File(dir, "binaryen"))
+    }
+    System.getProperty("user.home")?.takeIf(String::isNotBlank)?.let { raw ->
+        val gradleDir = File(raw, ".gradle")
+        add(File(gradleDir, "caches/nanowasm/binaryen"))
+        add(File(gradleDir, "binaryen"))
+    }
+}.distinctBy { it.absolutePath }
+
+private fun currentBinaryenHostSpec(): BinaryenHostSpec? {
+    val osName = System.getProperty("os.name").orEmpty().lowercase()
+    val osArch = System.getProperty("os.arch").orEmpty().lowercase()
+    val osKey = when {
+        "win" in osName -> "windows"
+        "mac" in osName || "darwin" in osName -> "macos"
+        "linux" in osName -> "linux"
+        else -> return null
+    }
+    val archKey = when (osArch) {
+        "x86_64", "amd64" -> "x86_64"
+        "aarch64", "arm64" -> "aarch64"
+        else -> return null
+    }
+    return BINARYEN_HOST_SPECS["$osKey-$archKey"]
+}
+
+private fun resolveBinaryenDownloadRoot(gradleUserHome: File?): File? {
+    val base = gradleUserHome
+        ?: System.getenv("GRADLE_USER_HOME")?.takeIf(String::isNotBlank)?.let(::File)
+        ?: System.getProperty("user.home")?.takeIf(String::isNotBlank)?.let { File(it, ".gradle") }
+        ?: return null
+    return File(base, "caches/nanowasm/binaryen")
+}
+
+internal fun downloadPinnedBinaryenWasmOpt(
+    gradleUserHome: File?,
+    logger: Logger? = null,
+    releaseBaseUrl: String = BINARYEN_RELEASE_BASE_URL,
+): File? {
+    val spec = currentBinaryenHostSpec() ?: return null
+    val cacheRoot = resolveBinaryenDownloadRoot(gradleUserHome) ?: return null
+    val installDir = File(cacheRoot, "binaryen-version_$DEFAULT_BINARYEN_VERSION")
+    val targetExe = File(installDir, "bin/${spec.exeName}")
+    if (targetExe.isFile && targetExe.canExecute()) return targetExe
+
+    return synchronized(BINARYEN_DOWNLOAD_LOCK) {
+        if (targetExe.isFile && targetExe.canExecute()) return@synchronized targetExe
+        try {
+            cacheRoot.mkdirs()
+            val lockFile = File(cacheRoot, ".binaryen-version_$DEFAULT_BINARYEN_VERSION.lock")
+            RandomAccessFile(lockFile, "rw").use { raf ->
+                raf.channel.lock().use {
+                    if (targetExe.isFile && targetExe.canExecute()) return@use targetExe
+                    fetchAndInstallBinaryen(cacheRoot, installDir, targetExe, spec, releaseBaseUrl, logger)
+                }
+            }
+        } catch (t: Throwable) {
+            logger?.warn(
+                "Failed to auto-download Binaryen version_$DEFAULT_BINARYEN_VERSION (${spec.platformTag}): ${t.message}",
+            )
+            null
+        }
+    }
+}
+
+private fun fetchAndInstallBinaryen(
+    cacheRoot: File,
+    installDir: File,
+    targetExe: File,
+    spec: BinaryenHostSpec,
+    releaseBaseUrl: String,
+    logger: Logger?,
+): File? {
+    val archiveName = "binaryen-version_$DEFAULT_BINARYEN_VERSION-${spec.platformTag}.tar.gz"
+    val url = "${releaseBaseUrl.trimEnd('/')}/$archiveName"
+    val uniqueSuffix = "${ProcessHandle.current().pid()}-${System.nanoTime()}"
+    val tempArchive = File(cacheRoot, "$archiveName.part-$uniqueSuffix")
+    val stagingDir = File(cacheRoot, "binaryen-version_$DEFAULT_BINARYEN_VERSION.stage-$uniqueSuffix")
+    try {
+        logger?.lifecycle(
+            "Downloading Binaryen version_$DEFAULT_BINARYEN_VERSION (${spec.platformTag}) for Wasm optimization...",
+        )
+        val actualSha = downloadWithSha256(url, tempArchive)
+        if (!actualSha.equals(spec.sha256, ignoreCase = true)) {
+            throw GradleException(
+                "SHA-256 mismatch for $archiveName: expected ${spec.sha256}, got $actualSha",
+            )
+        }
+        stagingDir.mkdirs()
+        extractBinaryenRuntimeFiles(tempArchive, stagingDir, spec.exeName)
+        val stagedExe = File(stagingDir, "bin/${spec.exeName}")
+        if (!stagedExe.isFile) {
+            throw GradleException("Binaryen archive $archiveName did not contain bin/${spec.exeName}")
+        }
+        stagedExe.setExecutable(true, false)
+        if (installDir.exists()) {
+            if (targetExe.isFile && targetExe.canExecute()) return targetExe
+            installDir.deleteRecursively()
+        }
+        try {
+            Files.move(stagingDir.toPath(), installDir.toPath(), StandardCopyOption.ATOMIC_MOVE)
+        } catch (_: Throwable) {
+            Files.move(stagingDir.toPath(), installDir.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        }
+        targetExe.setExecutable(true, false)
+        return targetExe.takeIf { it.isFile && it.canExecute() }
+    } finally {
+        tempArchive.delete()
+        if (stagingDir.exists()) stagingDir.deleteRecursively()
+    }
+}
+
+private fun downloadWithSha256(url: String, destFile: File): String {
+    val client = HttpClient.newBuilder()
+        .followRedirects(HttpClient.Redirect.NORMAL)
+        .connectTimeout(Duration.ofSeconds(30))
+        .build()
+    var lastError: Throwable? = null
+    for (attempt in 1..3) {
+        try {
+            val request = HttpRequest.newBuilder(URI.create(url))
+                .GET()
+                .timeout(Duration.ofMinutes(3))
+                .header("User-Agent", "nanowasm-kmp-gradle-plugin")
+                .build()
+            val response = client.send(request, HttpResponse.BodyHandlers.ofInputStream())
+            if (response.statusCode() !in 200..299) {
+                response.body().close()
+                throw GradleException("HTTP ${response.statusCode()} downloading $url")
+            }
+            val digest = MessageDigest.getInstance("SHA-256")
+            response.body().use { body ->
+                DigestInputStream(body, digest).use { dis ->
+                    destFile.outputStream().buffered().use { out ->
+                        dis.copyTo(out)
+                    }
+                }
+            }
+            return digest.digest().joinToString("") { byte -> "%02x".format(byte) }
+        } catch (t: Throwable) {
+            lastError = t
+            destFile.delete()
+            if (attempt < 3) {
+                Thread.sleep(attempt * 1000L)
+            }
+        }
+    }
+    throw lastError ?: GradleException("Failed to download $url")
+}
+
+private fun isBinaryenRuntimeEntry(relPath: String, exeName: String): Boolean {
+    if (relPath == "bin/$exeName") return true
+    if (relPath.startsWith("bin/") && relPath.endsWith(".dll", ignoreCase = true) && '/' !in relPath.removePrefix("bin/")) {
+        return true
+    }
+    if (relPath.startsWith("lib/") && '/' !in relPath.removePrefix("lib/")) {
+        val name = relPath.removePrefix("lib/")
+        if (name.endsWith(".dylib") || name.endsWith(".so") || ".so." in name) return true
+    }
+    return false
+}
+
+internal fun extractBinaryenRuntimeFiles(archive: File, destRoot: File, exeName: String) {
+    val destCanonical = destRoot.toPath().toAbsolutePath().normalize()
+    val header = ByteArray(512)
+    var nextLongName: String? = null
+    var nextLongLink: String? = null
+    var paxPath: String? = null
+    var paxLinkPath: String? = null
+    var paxSize: Long? = null
+
+    GZIPInputStream(BufferedInputStream(archive.inputStream())).use { tar ->
+        while (true) {
+            if (!readFullyOrEof(tar, header)) break
+            if (header.all { it == 0.toByte() }) break
+
+            val rawName = parseTarString(header, 0, 100)
+            val prefix = parseTarString(header, 345, 155)
+            val rawLink = parseTarString(header, 157, 100)
+            val rawSize = parseTarSize(header)
+            val typeFlag = header[156].toInt().toChar()
+
+            val effectiveName = paxPath ?: nextLongName ?: if (prefix.isNotEmpty()) "$prefix/$rawName" else rawName
+            val effectiveLink = paxLinkPath ?: nextLongLink ?: rawLink
+            val entrySize = paxSize ?: rawSize
+
+            when (typeFlag) {
+                'L' -> {
+                    val data = readExactTarBytes(tar, entrySize)
+                    skipTarPadding(tar, entrySize)
+                    nextLongName = data.decodeToString().trimEnd('\u0000')
+                    continue
+                }
+                'K' -> {
+                    val data = readExactTarBytes(tar, entrySize)
+                    skipTarPadding(tar, entrySize)
+                    nextLongLink = data.decodeToString().trimEnd('\u0000')
+                    continue
+                }
+                'x' -> {
+                    val data = readExactTarBytes(tar, entrySize)
+                    skipTarPadding(tar, entrySize)
+                    val pax = parsePaxHeaders(data.decodeToString())
+                    pax["path"]?.let { paxPath = it }
+                    pax["linkpath"]?.let { paxLinkPath = it }
+                    pax["size"]?.toLongOrNull()?.let { paxSize = it }
+                    continue
+                }
+                'g' -> {
+                    skipExact(tar, entrySize)
+                    skipTarPadding(tar, entrySize)
+                    continue
+                }
+            }
+
+            nextLongName = null
+            nextLongLink = null
+            paxPath = null
+            paxLinkPath = null
+            paxSize = null
+
+            val normalized = effectiveName.trimStart('/').replace('\\', '/')
+            val stripped = normalized.substringAfter('/', missingDelimiterValue = "")
+            val keep = stripped.isNotEmpty() &&
+                !stripped.split('/').any { it == ".." || it.isEmpty() } &&
+                isBinaryenRuntimeEntry(stripped, exeName)
+
+            if (!keep) {
+                skipExact(tar, entrySize)
+                skipTarPadding(tar, entrySize)
+                continue
+            }
+
+            val outPath = destCanonical.resolve(stripped).normalize()
+            if (!outPath.startsWith(destCanonical)) {
+                throw GradleException("Unsafe tar entry path: $effectiveName")
+            }
+            Files.createDirectories(outPath.parent)
+
+            when (typeFlag) {
+                '0', '\u0000' -> {
+                    copyExactToFile(tar, entrySize, outPath)
+                    skipTarPadding(tar, entrySize)
+                    if (stripped.startsWith("bin/") || stripped.startsWith("lib/")) {
+                        outPath.toFile().setExecutable(true, false)
+                    }
+                }
+                '2' -> {
+                    skipExact(tar, entrySize)
+                    skipTarPadding(tar, entrySize)
+                    Files.deleteIfExists(outPath)
+                    Files.createSymbolicLink(outPath, Path.of(effectiveLink))
+                }
+                else -> {
+                    skipExact(tar, entrySize)
+                    skipTarPadding(tar, entrySize)
+                }
+            }
+        }
+    }
+}
+
+private fun parseTarString(buf: ByteArray, offset: Int, length: Int): String {
+    var end = offset
+    val limit = offset + length
+    while (end < limit && buf[end] != 0.toByte()) end++
+    return buf.copyOfRange(offset, end).decodeToString()
+}
+
+private fun parseTarSize(buf: ByteArray): Long {
+    val offset = 124
+    val length = 12
+    val first = buf[offset].toInt() and 0xff
+    if ((first and 0x80) != 0) {
+        var value = (first and 0x7f).toLong()
+        for (i in 1 until length) {
+            value = (value shl 8) or (buf[offset + i].toLong() and 0xff)
+        }
+        return value
+    }
+    val text = parseTarString(buf, offset, length).trim()
+    return if (text.isEmpty()) 0L else text.toLong(8)
+}
+
+private fun parsePaxHeaders(text: String): Map<String, String> {
+    val result = linkedMapOf<String, String>()
+    var idx = 0
+    while (idx < text.length) {
+        val space = text.indexOf(' ', idx)
+        if (space <= idx) break
+        val recLen = text.substring(idx, space).toIntOrNull() ?: break
+        val end = (idx + recLen).coerceAtMost(text.length)
+        val record = text.substring(space + 1, end).trimEnd('\n')
+        val eq = record.indexOf('=')
+        if (eq > 0) {
+            result[record.substring(0, eq)] = record.substring(eq + 1)
+        }
+        if (recLen <= 0) break
+        idx += recLen
+    }
+    return result
+}
+
+private fun readFullyOrEof(input: InputStream, buf: ByteArray): Boolean {
+    var read = 0
+    while (read < buf.size) {
+        val n = input.read(buf, read, buf.size - read)
+        if (n < 0) {
+            if (read == 0) return false
+            throw EOFException("Unexpected EOF in tar header")
+        }
+        read += n
+    }
+    return true
+}
+
+private fun readExactTarBytes(input: InputStream, size: Long): ByteArray {
+    check(size in 0..Int.MAX_VALUE.toLong()) { "Tar metadata entry too large: $size" }
+    val out = ByteArray(size.toInt())
+    var offset = 0
+    while (offset < out.size) {
+        val n = input.read(out, offset, out.size - offset)
+        if (n < 0) throw EOFException("Unexpected EOF in tar entry")
+        offset += n
+    }
+    return out
+}
+
+private fun copyExactToFile(input: InputStream, size: Long, dest: Path) {
+    val buf = ByteArray(65536)
+    var remaining = size
+    Files.newOutputStream(dest).buffered().use { out ->
+        while (remaining > 0L) {
+            val toRead = minOf(buf.size.toLong(), remaining).toInt()
+            val n = input.read(buf, 0, toRead)
+            if (n < 0) throw EOFException("Unexpected EOF while extracting $dest")
+            out.write(buf, 0, n)
+            remaining -= n.toLong()
+        }
+    }
+}
+
+private fun skipExact(input: InputStream, size: Long) {
+    var remaining = size
+    val buf = ByteArray(16384)
+    while (remaining > 0L) {
+        val toRead = minOf(buf.size.toLong(), remaining).toInt()
+        val n = input.read(buf, 0, toRead)
+        if (n < 0) throw EOFException("Unexpected EOF while skipping tar entry")
+        remaining -= n.toLong()
+    }
+}
+
+private fun skipTarPadding(input: InputStream, size: Long) {
+    val rem = (size % 512L).toInt()
+    if (rem != 0) {
+        skipExact(input, (512 - rem).toLong())
+    }
 }
 
 private fun findNewestBinaryenWasmOpt(root: File, exeName: String): File? {

@@ -27,13 +27,14 @@ import org.gradle.kotlin.dsl.getByType
 import org.gradle.kotlin.dsl.named
 import org.gradle.kotlin.dsl.register
 import org.gradle.language.jvm.tasks.ProcessResources
+import org.jetbrains.kotlin.gradle.ExperimentalWasmDsl
 import org.jetbrains.kotlin.gradle.dsl.KotlinMultiplatformExtension
 import org.jetbrains.kotlin.gradle.plugin.KotlinPlatformType
 import java.security.MessageDigest
 import javax.inject.Inject
 
 private val SDK_VERSION: String =
-    NanoWasmExtensionPlugin::class.java.`package`.implementationVersion ?: "0.1.1"
+    NanoWasmExtensionPlugin::class.java.`package`.implementationVersion ?: "0.1.2"
 private val GUEST_RUNTIME_COORDINATE: String
     get() = "dev.brahmkshatriya.nanowasm:guest-runtime:$SDK_VERSION"
 private const val SERIALIZATION_CBOR_COORDINATE: String =
@@ -302,7 +303,8 @@ class NanoWasmExtensionPlugin : Plugin<Project> {
 
         extensions.getByType<KotlinMultiplatformExtension>().apply {
             if (targets.findByName("wasmWasi") == null) {
-                wasmWasi { nodejs() }
+                @OptIn(ExperimentalWasmDsl::class)
+                wasmWasi { wasmtime() }
             }
         }
 
@@ -377,6 +379,13 @@ class NanoWasmExtensionPlugin : Plugin<Project> {
                     .orElse(providers.environmentVariable("NANOWASM_WASM_OPT")),
             )
             gradleUserHomePath.convention(gradle.gradleUserHomeDir.absolutePath)
+            offlineMode.convention(gradle.startParameter.isOffline)
+            autoDownloadBinaryen.convention(
+                providers.gradleProperty("nanowasmDownloadBinaryen")
+                    .orElse(providers.environmentVariable("NANOWASM_DOWNLOAD_BINARYEN"))
+                    .map(String::toBoolean)
+                    .orElse(true),
+            )
             extensionId.set(settings.extensionId)
             extensionName.set(settings.displayName)
             extensionVersion.set(settings.extensionVersion)
@@ -470,6 +479,13 @@ class NanoWasmHostPlugin : Plugin<Project> {
                     .orElse(providers.environmentVariable("NANOWASM_WASM_OPT")),
             )
             gradleUserHomePath.convention(gradle.gradleUserHomeDir.absolutePath)
+            offlineMode.convention(gradle.startParameter.isOffline)
+            autoDownloadBinaryen.convention(
+                providers.gradleProperty("nanowasmDownloadBinaryen")
+                    .orElse(providers.environmentVariable("NANOWASM_DOWNLOAD_BINARYEN"))
+                    .map(String::toBoolean)
+                    .orElse(true),
+            )
             outputDirectory.convention(layout.buildDirectory.dir("nanowasm/runtime"))
         }
 

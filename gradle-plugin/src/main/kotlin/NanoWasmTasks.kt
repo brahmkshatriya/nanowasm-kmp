@@ -248,6 +248,12 @@ abstract class ExportNanoWasmExtensionTask @Inject constructor(
     @get:Internal
     abstract val gradleUserHomePath: Property<String>
 
+    @get:Internal
+    abstract val offlineMode: Property<Boolean>
+
+    @get:Internal
+    abstract val autoDownloadBinaryen: Property<Boolean>
+
     @get:OutputFile
     abstract val outputWasm: RegularFileProperty
 
@@ -345,8 +351,11 @@ abstract class ExportNanoWasmExtensionTask @Inject constructor(
             val compacted = File(temporaryDir, "string-compacted.wasm")
             compactKotlinWasmStringPool(prunedInitial, compacted, logger)
             val wasmOpt = findWasmOptExecutable(
-                wasmOptExecutable.orNull,
-                gradleUserHomePath.orNull?.let(::File),
+                explicitPath = wasmOptExecutable.orNull,
+                gradleUserHome = gradleUserHomePath.orNull?.let(::File),
+                offlineMode = offlineMode.getOrElse(false),
+                autoDownload = autoDownloadBinaryen.getOrElse(true),
+                logger = logger,
             )
             if (wasmOpt != null) {
                 val optimized = File(temporaryDir, "wasm-opt.wasm")
@@ -621,6 +630,12 @@ abstract class BuildNanoWasmRuntimeTask @Inject constructor(
     @get:Internal
     abstract val gradleUserHomePath: Property<String>
 
+    @get:Internal
+    abstract val offlineMode: Property<Boolean>
+
+    @get:Internal
+    abstract val autoDownloadBinaryen: Property<Boolean>
+
     @get:OutputDirectory
     abstract val outputDirectory: DirectoryProperty
 
@@ -643,8 +658,11 @@ abstract class BuildNanoWasmRuntimeTask @Inject constructor(
         val shouldOptimize = optimizeWasm.getOrElse(true)
         val wasmOpt = if (shouldOptimize) {
             findWasmOptExecutable(
-                wasmOptExecutable.orNull,
-                gradleUserHomePath.orNull?.let(::File),
+                explicitPath = wasmOptExecutable.orNull,
+                gradleUserHome = gradleUserHomePath.orNull?.let(::File),
+                offlineMode = offlineMode.getOrElse(false),
+                autoDownload = autoDownloadBinaryen.getOrElse(true),
+                logger = logger,
             )
         } else {
             null

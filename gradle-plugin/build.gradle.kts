@@ -11,7 +11,7 @@ plugins {
 group = "dev.brahmkshatriya.nanowasm"
 version = providers.gradleProperty("VERSION")
     .orElse(providers.environmentVariable("NANOWASM_KMP_VERSION"))
-    .orElse("0.1.1")
+    .orElse("0.1.2")
     .get()
 
 kotlin {
@@ -21,6 +21,7 @@ kotlin {
 dependencies {
     implementation("org.jetbrains.kotlin:kotlin-gradle-plugin:2.5.0")
     compileOnly("org.jetbrains.kotlin:kotlin-compiler-embeddable:2.5.0")
+    testImplementation(kotlin("test"))
 }
 
 java {

@@ -118,6 +118,10 @@ jobs:
           test -s lib/build/native/linuxArm64/libnanowasm_kmp.a
           test -s lib/build/native/jvmLinuxArm64/libnanowasm_kmp.so
           test -s lib/worker/build/native/linuxArm64/libnanowasm_kmp_worker_host.a
+          if nm -u lib/build/native/linuxArm64/libnanowasm_kmp.a lib/worker/build/native/linuxArm64/libnanowasm_kmp_worker_host.a | grep -q '__aarch64_'; then
+            echo "Unexpected GCC outline-atomics helper symbols in Linux ARM64 static libraries" >&2
+            exit 1
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: nanowasm-kmp-linux-arm64-native-${{ needs.prepare.outputs.version }}
@@ -325,6 +329,10 @@ jobs:
           test -s lib/build/native/linuxArm64/libnanowasm_kmp.a
           test -s lib/build/native/jvmLinuxArm64/libnanowasm_kmp.so
           test -s lib/worker/build/native/linuxArm64/libnanowasm_kmp_worker_host.a
+          if nm -u lib/build/native/linuxArm64/libnanowasm_kmp.a lib/worker/build/native/linuxArm64/libnanowasm_kmp_worker_host.a | grep -q '__aarch64_'; then
+            echo "Unexpected GCC outline-atomics helper symbols in Linux ARM64 static libraries" >&2
+            exit 1
+          fi
           repository="$GITHUB_WORKSPACE/release/linux-arm64-repository"
           rm -rf "$repository"
           export NANOWASM_MAVEN_REPOSITORY="$repository"

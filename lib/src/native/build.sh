@@ -146,8 +146,12 @@ build_linux_arm64() {
     local cc ar
     cc="$(find_linux_arm64_tool gcc)"
     ar="$(find_linux_arm64_tool ar)"
+    local extra_cflags=()
+    if "$cc" -mno-outline-atomics -x c -c /dev/null -o /dev/null 2>/dev/null; then
+        extra_cflags+=(-mno-outline-atomics)
+    fi
     compile_static_lib "$ROOT/lib/build/native/linuxArm64" "$cc" "$ar" \
-        -std=c11 -O2 -fPIC -Wall -Wextra -Werror
+        -std=c11 -O2 -fPIC -Wall -Wextra -Werror ${extra_cflags[@]+"${extra_cflags[@]}"}
 }
 
 resolve_windows_toolchain() {
@@ -317,6 +321,8 @@ build_worker_linux() {
     local bridge_fn="$2"
     local cc="$3"
     local ar="$4"
+    shift 4
+    local extra_cflags=("$@")
 
     local lib_out="$ROOT/lib/build/native/$konan_dir"
     if [[ ! -f "$lib_out/libnanowasm_kmp.a" ]]; then
@@ -325,14 +331,15 @@ build_worker_linux() {
     local worker_out="$ROOT/lib/worker/build/native/$konan_dir"
     mkdir -p "$worker_out"
     local worker_bin="$worker_out/nanowasm-kmp-worker"
-    "$cc" -std=c11 -O2 -Wall -Wextra -Werror -s \
+    "$cc" -std=c11 -O2 -Wall -Wextra -Werror -s ${extra_cflags[@]+"${extra_cflags[@]}"} \
         -ffunction-sections -fdata-sections -Wl,--gc-sections \
         -I"$NATIVE_DIR" \
         "$NATIVE_DIR/nanowasm_kmp_worker.c" \
         "$lib_out/libnanowasm_kmp.a" \
         -lpthread -ldl -lm \
         -o "$worker_bin"
-    pack_and_archive_worker_host "$worker_bin" "" "$worker_out" "$cc" "$ar" -std=c11 -O2 -fPIC
+    pack_and_archive_worker_host "$worker_bin" "" "$worker_out" "$cc" "$ar" \
+        -std=c11 -O2 -fPIC ${extra_cflags[@]+"${extra_cflags[@]}"}
 }
 
 build_worker_linux_x64() {
@@ -345,7 +352,11 @@ build_worker_linux_arm64() {
     local cc ar
     cc="$(find_linux_arm64_tool gcc)"
     ar="$(find_linux_arm64_tool ar)"
-    build_worker_linux linuxArm64 build_linux_arm64 "$cc" "$ar"
+    local extra_cflags=()
+    if "$cc" -mno-outline-atomics -x c -c /dev/null -o /dev/null 2>/dev/null; then
+        extra_cflags+=(-mno-outline-atomics)
+    fi
+    build_worker_linux linuxArm64 build_linux_arm64 "$cc" "$ar" ${extra_cflags[@]+"${extra_cflags[@]}"}
 }
 
 build_worker_macos_arm64() {
