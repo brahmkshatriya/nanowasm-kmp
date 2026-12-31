@@ -19,6 +19,7 @@ private object FallbackNanoWasmWorkerPool : PlatformNanoWasmWorkerPool {
         extensionId: String,
         extensionName: String,
         runtime: NanoWasmRuntime?,
+        runtimeLoader: (suspend () -> NanoWasmRuntime?)?,
         manifest: NanoWasmExtensionManifest?,
         services: NanoWasmHostServices,
         limits: NanoWasmLimits,

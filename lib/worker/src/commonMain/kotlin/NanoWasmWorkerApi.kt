@@ -53,16 +53,14 @@ class NanoWasmProcessWorkerPool(
         val effectiveName = extensionName.ifBlank { manifest?.name ?: effectiveId }
 
         if (backend.isSupported) {
-            val runtimeForWorker = if (config.runtimeDirectory.isNullOrBlank()) {
-                runtime ?: resolveFallbackRuntime(runtimeLoader)
-            } else {
-                runtime
-            }
             val loaded = backend.tryLoadExtension(
                 wasm = wasm,
                 extensionId = effectiveId,
                 extensionName = effectiveName,
-                runtime = runtimeForWorker,
+                runtime = runtime,
+                runtimeLoader = runtimeLoader?.let { loader ->
+                    suspend { resolveFallbackRuntime(loader) }
+                },
                 manifest = manifest,
                 services = services,
                 limits = limits,
@@ -115,6 +113,7 @@ internal interface PlatformNanoWasmWorkerPool {
         extensionId: String,
         extensionName: String,
         runtime: NanoWasmRuntime?,
+        runtimeLoader: (suspend () -> NanoWasmRuntime?)?,
         manifest: NanoWasmExtensionManifest?,
         services: NanoWasmHostServices,
         limits: NanoWasmLimits,

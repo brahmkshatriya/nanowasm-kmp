@@ -168,6 +168,77 @@ class NanoWasmProcessWorkerTest {
         }
     }
 
+    @Test
+    fun missingConfiguredRuntimeDirectoryFallsBackToRuntimeLoader() = runBlocking {
+        val helperRuntime = NanoWasmRuntime(
+            modules = listOf(NanoWasmRuntimeModule(name = "helper", wasm = buildHelperRuntimeWasm())),
+        )
+        val extWasm = buildExtensionProtocolWasm(useHelperImport = true, includeHttpImports = false)
+        var loaderCalls = 0
+        val pool = NanoWasmProcessWorkerPool(
+            NanoWasmWorkerConfig(
+                processNamePrefix = "fallback-rt-",
+                useZygote = false,
+                runtimeDirectory = "/nonexistent/nanowasm-runtime-dir",
+                fallbackInProcess = false,
+            ),
+        )
+        try {
+            val loaded = pool.loadExtension(
+                wasm = extWasm,
+                extensionId = "demo.fallback-rt",
+                extensionName = "Fallback Runtime",
+                runtimeLoader = {
+                    loaderCalls += 1
+                    helperRuntime
+                },
+                limits = NanoWasmLimits(maxExecutionMillis = 10_000L, fuel = 0L),
+                proxyFactory = ::RawTestProxy,
+            )
+            try {
+                val res = loaded.api.transport.invoke(methodId = 1, arguments = byteArrayOf(21, 9))
+                assertContentEquals(byteArrayOf(42, 9), res)
+                assertEquals(1, loaderCalls)
+            } finally {
+                loaded.shutdown()
+            }
+        } finally {
+            pool.close()
+        }
+    }
+
+    @Test
+    fun missingConfiguredRuntimeDirectoryWithoutFallbackFailsExplicitly() = runBlocking {
+        val extWasm = buildExtensionProtocolWasm(useHelperImport = true, includeHttpImports = false)
+        val missingDir = "/nonexistent/nanowasm-runtime-dir"
+        val pool = NanoWasmProcessWorkerPool(
+            NanoWasmWorkerConfig(
+                processNamePrefix = "missing-rt-",
+                useZygote = false,
+                runtimeDirectory = missingDir,
+                fallbackInProcess = true,
+            ),
+        )
+        try {
+            val err = assertFailsWith<IllegalStateException> {
+                pool.loadExtension(
+                    wasm = extWasm,
+                    extensionId = "demo.missing-rt",
+                    extensionName = "Missing Runtime",
+                    limits = NanoWasmLimits(maxExecutionMillis = 10_000L, fuel = 0L),
+                    proxyFactory = ::RawTestProxy,
+                )
+            }
+            assertTrue(
+                err.message?.contains("runtime directory is unavailable", ignoreCase = true) == true &&
+                    err.message?.contains(missingDir) == true,
+                "Expected explicit missing runtimeDirectory error, got: ${err.message}",
+            )
+        } finally {
+            pool.close()
+        }
+    }
+
     private suspend fun delayWithOptionalPause(
         pause: Boolean,
         pauseAction: () -> AutoCloseable?,

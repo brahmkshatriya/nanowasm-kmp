@@ -11,7 +11,7 @@ plugins {
 group = "dev.brahmkshatriya.nanowasm"
 version = providers.gradleProperty("VERSION")
     .orElse(providers.environmentVariable("NANOWASM_KMP_VERSION"))
-    .orElse("0.1.2")
+    .orElse("0.1.3")
     .get()
 
 kotlin {

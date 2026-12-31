@@ -102,6 +102,12 @@ private sealed class ZygoteSpawnResult {
     data object ConnectionBroken : ZygoteSpawnResult()
 }
 
+private sealed interface RuntimeDirectoryResolution {
+    data object None : RuntimeDirectoryResolution
+    class Directory(val path: String) : RuntimeDirectoryResolution
+    data object MaterializeFailed : RuntimeDirectoryResolution
+}
+
 @OptIn(ExperimentalForeignApi::class, ExperimentalAtomicApi::class)
 private class ManagedIpcConn(
     private val raw: CPointer<nanowasm_kmp_ipc_conn_t>,
@@ -168,6 +174,7 @@ private class DesktopNativeNanoWasmWorkerPool(
         extensionId: String,
         extensionName: String,
         runtime: NanoWasmRuntime?,
+        runtimeLoader: (suspend () -> NanoWasmRuntime?)?,
         manifest: NanoWasmExtensionManifest?,
         services: NanoWasmHostServices,
         limits: NanoWasmLimits,
@@ -177,7 +184,11 @@ private class DesktopNativeNanoWasmWorkerPool(
     ): NanoWasmLoadedExtension<T>? {
         if (poolClosed.load() != 0) return null
         val workerExe = resolveWorkerExecutable() ?: return null
-        val runtimeDir = resolveRuntimeDirectory(runtime)
+        val runtimeDir = when (val resolved = resolveRuntimeDirectory(runtime, runtimeLoader)) {
+            RuntimeDirectoryResolution.None -> null
+            is RuntimeDirectoryResolution.Directory -> resolved.path
+            RuntimeDirectoryResolution.MaterializeFailed -> return null
+        }
         val serverHandle = createLoopbackServer() ?: return null
         val token = generateWorkerAuthToken() ?: run {
             nanowasm_kmp_ipc_server_close(serverHandle.server)
@@ -309,14 +320,52 @@ private class DesktopNativeNanoWasmWorkerPool(
         return materializeEmbeddedWorker(config.cacheDirectory)
     }
 
-    private suspend fun resolveRuntimeDirectory(runtime: NanoWasmRuntime?): String? {
-        config.runtimeDirectory?.trim()?.takeIf { it.isNotEmpty() }?.let { configured ->
-            if (nanowasm_kmp_worker_file_readable("$configured/runtime.tsv") != 0) return configured
+    private suspend fun resolveRuntimeDirectory(
+        runtime: NanoWasmRuntime?,
+        runtimeLoader: (suspend () -> NanoWasmRuntime?)?,
+    ): RuntimeDirectoryResolution {
+        val configured = config.runtimeDirectory?.trim()?.takeIf { it.isNotEmpty() }
+        if (configured != null) {
+            if (nanowasm_kmp_worker_file_readable("$configured/runtime.tsv") != 0) {
+                return RuntimeDirectoryResolution.Directory(configured)
+            }
+            evictStaleZygote(configured)
+            config.logger?.log(
+                NanoWasmExtensionLogEvent(
+                    extensionId = null,
+                    level = NanoWasmExtensionLogEvent.Level.Warning,
+                    message = "Configured NanoWasm runtime directory is unavailable (missing runtime.tsv): $configured",
+                ),
+            )
+            val fallback = runtime ?: runtimeLoader?.invoke()
+                ?: error("Configured NanoWasm runtime directory is unavailable (missing runtime.tsv): $configured")
+            return materializeRuntimeDirectory(fallback)
         }
-        if (runtime == null) return null
-        return runtimeCacheMutex.withLock {
+        val resolvedRuntime = runtime ?: runtimeLoader?.invoke() ?: return RuntimeDirectoryResolution.None
+        return materializeRuntimeDirectory(resolvedRuntime)
+    }
+
+    private suspend fun materializeRuntimeDirectory(runtime: NanoWasmRuntime): RuntimeDirectoryResolution {
+        val dir = runtimeCacheMutex.withLock {
             withContext(Dispatchers.IO) { materializeRuntimeDirectoryBlocking(runtime) }
         }
+        return if (dir != null) {
+            RuntimeDirectoryResolution.Directory(dir)
+        } else {
+            config.logger?.log(
+                NanoWasmExtensionLogEvent(
+                    extensionId = null,
+                    level = NanoWasmExtensionLogEvent.Level.Warning,
+                    message = "Failed to materialize NanoWasm runtime directory in worker cache",
+                ),
+            )
+            RuntimeDirectoryResolution.MaterializeFailed
+        }
+    }
+
+    private suspend fun evictStaleZygote(runtimeDir: String) {
+        val stale = zygoteMapMutex.withLock { zygotes[runtimeDir] } ?: return
+        retireOrCloseBrokenZygote(runtimeDir, stale)
     }
 
     private fun materializeRuntimeDirectoryBlocking(runtime: NanoWasmRuntime): String? {
