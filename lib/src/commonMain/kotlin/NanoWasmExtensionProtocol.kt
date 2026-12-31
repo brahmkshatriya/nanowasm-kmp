@@ -624,12 +624,14 @@ private class MultiplexedExtensionSession private constructor(
         val iterator = activeCalls.entries.iterator()
         while (iterator.hasNext()) {
             val entry = iterator.next()
-            val state = muxStatus(entry.key, 0)
+            val callId = entry.key
+            val deferred = entry.value
+            val state = muxStatus(callId, 0)
             if (state == ExtensionProtocol.PENDING) continue
             iterator.remove()
-            val outcome = collectAndCloseLocked(entry.key, state)
+            val outcome = collectAndCloseLocked(callId, state)
             if (finished == null) finished = mutableListOf()
-            finished.add(entry.value to outcome)
+            finished.add(deferred to outcome)
         }
         return finished ?: emptyList()
     }
