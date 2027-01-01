@@ -22,7 +22,28 @@ int nw_mem_init(NwVM *vm, uint32_t initial_pages, uint32_t max_pages) {
         nw_set_error(vm, "initial linear memory exceeds max_memory_bytes");
         return 0;
     }
+#if UINTPTR_MAX <= 0xFFFFFFFFu
+    /* Keep 32-bit virtual reservations bounded so multiple VMs fit in 32-bit address space. */
+    uint64_t max_32_mem = 32ULL * 1024 * 1024;
+    if (init_bytes > max_32_mem) max_32_mem = init_bytes;
+    if (max_32_mem > 512ULL * 1024 * 1024) {
+        nw_set_error(vm, "initial linear memory exceeds 32-bit address space limit");
+        return 0;
+    }
+    if (limit_bytes > max_32_mem) limit_bytes = max_32_mem;
+#endif
     void *base = nw_vmem_reserve((size_t)limit_bytes);
+#if UINTPTR_MAX <= 0xFFFFFFFFu
+    while (!base && limit_bytes > init_bytes && limit_bytes > 4ULL * 1024 * 1024) {
+        uint64_t next = limit_bytes / 2ULL;
+        if (next < init_bytes) next = init_bytes;
+        if (next < NW_PAGE_SIZE) next = NW_PAGE_SIZE;
+        next = (next + NW_PAGE_SIZE - 1ULL) & ~((uint64_t)NW_PAGE_SIZE - 1ULL);
+        if (next >= limit_bytes) break;
+        limit_bytes = next;
+        base = nw_vmem_reserve((size_t)limit_bytes);
+    }
+#endif
     if (!base) {
         nw_set_error(vm, "failed to reserve linear memory");
         return 0;
@@ -102,10 +123,24 @@ static int gc_ensure_committed(NwVM *vm, uint32_t half, uint32_t needed_in_half)
 int nw_gc_init(NwVM *vm) {
     uint64_t cap = vm->limits.max_gc_bytes;
     if (cap < 4ULL * 1024 * 1024) cap = 4ULL * 1024 * 1024;
+#if UINTPTR_MAX <= 0xFFFFFFFFu
+    /* Keep 32-bit GC semispace reservations bounded (2x 32 MiB max) and back off under fragmentation. */
+    if (cap > 32ULL * 1024 * 1024) cap = 32ULL * 1024 * 1024;
+#else
     if (cap > 512ULL * 1024 * 1024) cap = 512ULL * 1024 * 1024;
+#endif
     uint32_t space = (uint32_t)((cap + NW_GC_COMMIT_CHUNK - 1ULL) & ~((uint64_t)NW_GC_COMMIT_CHUNK - 1ULL));
 
     void *arena = nw_vmem_reserve((size_t)space * 2u);
+#if UINTPTR_MAX <= 0xFFFFFFFFu
+    while (!arena && space > 4u * 1024u * 1024u) {
+        uint32_t next = (space / 2u) & ~(NW_GC_COMMIT_CHUNK - 1u);
+        if (next < 4u * 1024u * 1024u) next = 4u * 1024u * 1024u;
+        if (next >= space) break;
+        space = next;
+        arena = nw_vmem_reserve((size_t)space * 2u);
+    }
+#endif
     if (!arena) {
         nw_set_error(vm, "failed to reserve GC arena");
         return 0;

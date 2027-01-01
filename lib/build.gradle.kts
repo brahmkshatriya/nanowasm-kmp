@@ -17,7 +17,7 @@ plugins {
 group = property("GROUP").toString()
 version = providers.gradleProperty("VERSION")
     .orElse(providers.environmentVariable("NANOWASM_KMP_VERSION"))
-    .orElse("0.1.3")
+    .orElse("0.1.4")
     .get()
 
 val nanowasmBash = providers.environmentVariable("NANOWASM_BASH").orElse("bash")
@@ -121,21 +121,24 @@ val buildIosSimulatorArm64NativeBridge = registerStaticNativeBuild(
     "iosSimulatorArm64",
 )
 
-val buildAndroidArm64NativeBridge = tasks.register<Exec>("buildAndroidArm64NativeBridge") {
-    description = "Build the Android ARM64 JNI NanoWasm library."
+fun registerAndroidNativeBuild(
+    taskName: String,
+    command: String,
+    abi: String,
+) = tasks.register<Exec>(taskName) {
+    description = "Build the Android $abi JNI NanoWasm library."
     workingDir(rootProject.projectDir)
-    commandLine(nanowasmBash.get(), project.file("src/native/build.sh"), "android-arm64")
+    commandLine(nanowasmBash.get(), project.file("src/native/build.sh"), command)
     inputs.files(project.file("src/native/build.sh"), nativeJniFiles)
-    outputs.file(layout.buildDirectory.file("generated/jniLibs/arm64-v8a/libnanowasm_kmp.so"))
+    outputs.file(layout.buildDirectory.file("generated/jniLibs/$abi/libnanowasm_kmp.so"))
 }
 
-val buildAndroidX64NativeBridge = tasks.register<Exec>("buildAndroidX64NativeBridge") {
-    description = "Build the Android x86_64 JNI NanoWasm library."
-    workingDir(rootProject.projectDir)
-    commandLine(nanowasmBash.get(), project.file("src/native/build.sh"), "android-x86_64")
-    inputs.files(project.file("src/native/build.sh"), nativeJniFiles)
-    outputs.file(layout.buildDirectory.file("generated/jniLibs/x86_64/libnanowasm_kmp.so"))
-}
+val androidAbis = listOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64", "riscv64")
+val buildAndroidArm64NativeBridge = registerAndroidNativeBuild("buildAndroidArm64NativeBridge", "android-arm64", "arm64-v8a")
+val buildAndroidArmv7aNativeBridge = registerAndroidNativeBuild("buildAndroidArmv7aNativeBridge", "android-armv7a", "armeabi-v7a")
+val buildAndroidX86NativeBridge = registerAndroidNativeBuild("buildAndroidX86NativeBridge", "android-x86", "x86")
+val buildAndroidX64NativeBridge = registerAndroidNativeBuild("buildAndroidX64NativeBridge", "android-x86_64", "x86_64")
+val buildAndroidRiscv64NativeBridge = registerAndroidNativeBuild("buildAndroidRiscv64NativeBridge", "android-riscv64", "riscv64")
 
 val usePrebuiltAndroidNative = providers.gradleProperty("nanowasmAndroidPrebuilt")
     .map(String::toBoolean)
@@ -146,19 +149,26 @@ val androidJniDir = if (usePrebuiltAndroidNative.get()) prebuiltAndroidJniDir.as
 
 val buildAndroidNativeBridge = tasks.register("buildAndroidNativeBridge") {
     group = "build"
-    description = "Prepare both Android JNI payloads, or validate prebuilt CI payloads."
+    description = "Prepare all Android JNI payloads, or validate prebuilt CI payloads."
     val jniDir = androidJniDir
+    val requiredAbis = androidAbis
     if (usePrebuiltAndroidNative.get()) {
         inputs.dir(prebuiltAndroidJniDir)
     } else {
-        dependsOn(buildAndroidArm64NativeBridge, buildAndroidX64NativeBridge)
+        dependsOn(
+            buildAndroidArm64NativeBridge,
+            buildAndroidArmv7aNativeBridge,
+            buildAndroidX86NativeBridge,
+            buildAndroidX64NativeBridge,
+            buildAndroidRiscv64NativeBridge,
+        )
         outputs.dir(generatedAndroidJniDir)
     }
     doLast {
-        val arm64 = jniDir.resolve("arm64-v8a/libnanowasm_kmp.so")
-        val x64 = jniDir.resolve("x86_64/libnanowasm_kmp.so")
-        check(arm64.isFile && arm64.length() > 0) { "Missing Android ARM64 JNI payload: $arm64" }
-        check(x64.isFile && x64.length() > 0) { "Missing Android x86_64 JNI payload: $x64" }
+        for (abi in requiredAbis) {
+            val payload = jniDir.resolve("$abi/libnanowasm_kmp.so")
+            check(payload.isFile && payload.length() > 0) { "Missing Android $abi JNI payload: $payload" }
+        }
     }
 }
 

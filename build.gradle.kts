@@ -89,7 +89,7 @@ tasks.register("publishNanoWasmCommonToMavenRepository") {
 
 tasks.register("publishNanoWasmAndroidToMavenRepository") {
     group = "publishing"
-    description = "Publish the Android AARs with both supported Android ABIs."
+    description = "Publish the Android AARs with all supported Android ABIs."
     dependsOn(
         ":lib:publishAndroidPublicationToNanoWasmRepository",
         ":lib:worker:publishAndroidPublicationToNanoWasmRepository",

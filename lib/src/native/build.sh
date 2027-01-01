@@ -229,15 +229,30 @@ build_android_abi() {
     for src in "${CORE_SOURCES[@]}" "${JNI_SOURCES[@]}"; do
         jni_sources+=("$NATIVE_DIR/$src")
     done
+    local linker_flags=(-Wl,--version-script="$NATIVE_DIR/nanowasm_kmp_jni.map" -Wl,--gc-sections)
+    case "$abi" in
+        arm64-v8a|x86_64|riscv64)
+            linker_flags+=(-Wl,-z,max-page-size=16384)
+            ;;
+    esac
     "$cc" -std=c11 -O2 -fPIC -shared -fvisibility=hidden \
         -Wall -Wextra -Werror \
         -ffunction-sections -fdata-sections \
         -I"$NATIVE_DIR" \
         "${jni_sources[@]}" \
-        -Wl,--version-script="$NATIVE_DIR/nanowasm_kmp_jni.map" \
-        -Wl,--gc-sections -Wl,-z,max-page-size=16384 \
+        "${linker_flags[@]}" \
         -lm -llog \
         -o "$out/libnanowasm_kmp.so"
+}
+
+build_android_all() {
+    local pids=()
+    local target
+    for target in android-arm64 android-armv7a android-x86 android-x86_64 android-riscv64; do
+        "$0" "$target" &
+        pids+=($!)
+    done
+    wait_pids "${pids[@]}"
 }
 
 build_jvm_linux() {
@@ -418,11 +433,11 @@ case "${1:-}" in
     ios-arm64) build_ios_arm64 ;;
     ios-simulator-arm64) build_ios_simulator_arm64 ;;
     android-arm64) build_android_abi arm64-v8a aarch64-linux-android24-clang ;;
+    android-armv7a) build_android_abi armeabi-v7a armv7a-linux-androideabi24-clang ;;
+    android-x86) build_android_abi x86 i686-linux-android24-clang ;;
     android-x86_64) build_android_abi x86_64 x86_64-linux-android24-clang ;;
-    android-all)
-        "$0" android-arm64
-        "$0" android-x86_64
-        ;;
+    android-riscv64) build_android_abi riscv64 riscv64-linux-android35-clang ;;
+    android-all) build_android_all ;;
     jvm-linux-x64) build_jvm_linux_x64 ;;
     jvm-linux-arm64) build_jvm_linux_arm64 ;;
     jvm-linux-all)
@@ -434,7 +449,7 @@ case "${1:-}" in
     worker-macos-arm64) build_worker_macos_arm64 ;;
     worker-windows-x64) build_worker_windows_x64 ;;
     *)
-        echo "usage: $0 {linux-x64|linux-arm64|windows-x64|macos-x64|macos-arm64|ios-arm64|ios-simulator-arm64|android-arm64|android-x86_64|android-all|jvm-linux-x64|jvm-linux-arm64|jvm-linux-all|worker-linux-x64|worker-linux-arm64|worker-macos-arm64|worker-windows-x64}" >&2
+        echo "usage: $0 {linux-x64|linux-arm64|windows-x64|macos-x64|macos-arm64|ios-arm64|ios-simulator-arm64|android-arm64|android-armv7a|android-x86|android-x86_64|android-riscv64|android-all|jvm-linux-x64|jvm-linux-arm64|jvm-linux-all|worker-linux-x64|worker-linux-arm64|worker-macos-arm64|worker-windows-x64}" >&2
         exit 2
         ;;
 esac

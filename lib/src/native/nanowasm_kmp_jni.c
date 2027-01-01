@@ -8,10 +8,18 @@
 #include <string.h>
 
 /* ============================================================================
- * NanoWasm JNI Bridge (JVM & Android arm64-v8a / x86_64)
+ * NanoWasm JNI Bridge (JVM & Android arm64-v8a / armeabi-v7a / x86 / x86_64 / riscv64)
  *   - Direct non-blocking parallel HTTP bridge (up to 32 concurrent ops!)
  *   - Full custom host imports + caller linear memory + async polling
  * ============================================================================ */
+
+static inline jlong jni_ptr_to_handle(const void *ptr) {
+    return (jlong)(uintptr_t)ptr;
+}
+
+static inline void *jni_handle_to_ptr(jlong handle) {
+    return (void *)(uintptr_t)(uint64_t)handle;
+}
 
 static void jni_throw(JNIEnv *env, const char *msg) {
     jclass cls = (*env)->FindClass(env, "java/lang/IllegalStateException");
@@ -386,7 +394,7 @@ static int jni_import_invoke(
                 }
             }
             jlongArray jres = (jlongArray)(*env)->CallObjectMethod(
-                env, st->bridge, mid_inv, (jint)fn_idx, (jlong)(intptr_t)caller, jargs
+                env, st->bridge, mid_inv, (jint)fn_idx, jni_ptr_to_handle(caller), jargs
             );
             if ((*env)->ExceptionCheck(env)) {
                 (*env)->ExceptionClear(env);
@@ -504,7 +512,7 @@ static jlong jni_instantiate_impl(
         nanowasm_kmp_string_free(err);
         return 0;
     }
-    return (jlong)(intptr_t)inst;
+    return jni_ptr_to_handle(inst);
 }
 
 /* ---------- JNI Exports ---------- */
@@ -531,13 +539,13 @@ Java_dev_brahmkshatriya_nanowasm_internal_NativeNanoWasm_nativeCompile(
     nanowasm_kmp_module_t *mod = nanowasm_kmp_compile((const uint8_t *)bytes, (size_t)sz, &err);
     (*env)->ReleaseByteArrayElements(env, wasm, bytes, JNI_ABORT);
     if (!mod) { jni_throw(env, err); nanowasm_kmp_string_free(err); return 0; }
-    return (jlong)(intptr_t)mod;
+    return jni_ptr_to_handle(mod);
 }
 
 JNIEXPORT void JNICALL
 Java_dev_brahmkshatriya_nanowasm_internal_NativeNanoWasm_nativeModuleClose(
     JNIEnv *env, jclass cls, jlong h
-) { (void)env; (void)cls; nanowasm_kmp_module_close((nanowasm_kmp_module_t *)(intptr_t)h); }
+) { (void)env; (void)cls; nanowasm_kmp_module_close((nanowasm_kmp_module_t *)jni_handle_to_ptr(h)); }
 
 JNIEXPORT jlong JNICALL
 Java_dev_brahmkshatriya_nanowasm_internal_NativeNanoWasm_nativeInstantiate(
@@ -546,7 +554,7 @@ Java_dev_brahmkshatriya_nanowasm_internal_NativeNanoWasm_nativeInstantiate(
     jobject hh, jstring sb, jstring sg, jboolean sro, jlong smb, jint sme, jlong smf
 ) {
     (void)cls;
-    return jni_instantiate_impl(env, (nanowasm_kmp_module_t *)(intptr_t)mh, NULL, 0,
+    return jni_instantiate_impl(env, (nanowasm_kmp_module_t *)jni_handle_to_ptr(mh), NULL, 0,
         NULL, NULL, NULL, NULL, NULL, NULL, NULL,
         mm, fl, me, mt, mhc, mo, mhr, mwp, hh, sb, sg, sro, smb, sme, smf);
 }
@@ -558,7 +566,7 @@ Java_dev_brahmkshatriya_nanowasm_internal_NativeNanoWasm_nativeInstantiateWithRu
     jobject hh, jstring sb, jstring sg, jboolean sro, jlong smb, jint sme, jlong smf
 ) {
     (void)cls;
-    return jni_instantiate_impl(env, (nanowasm_kmp_module_t *)(intptr_t)mh, NULL, 0,
+    return jni_instantiate_impl(env, (nanowasm_kmp_module_t *)jni_handle_to_ptr(mh), NULL, 0,
         rn, rm, NULL, NULL, NULL, NULL, NULL,
         mm, fl, me, mt, mhc, mo, mhr, mwp, hh, sb, sg, sro, smb, sme, smf);
 }
@@ -571,7 +579,7 @@ Java_dev_brahmkshatriya_nanowasm_internal_NativeNanoWasm_nativeInstantiateWithRu
     jobject hh, jstring sb, jstring sg, jboolean sro, jlong smb, jint sme, jlong smf
 ) {
     (void)cls;
-    return jni_instantiate_impl(env, (nanowasm_kmp_module_t *)(intptr_t)mh, NULL, 0,
+    return jni_instantiate_impl(env, (nanowasm_kmp_module_t *)jni_handle_to_ptr(mh), NULL, 0,
         rn, rm, im, in_, ip, ir, ib,
         mm, fl, me, mt, mhc, mo, mhr, mwp, hh, sb, sg, sro, smb, sme, smf);
 }
@@ -641,14 +649,14 @@ Java_dev_brahmkshatriya_nanowasm_internal_NativeNanoWasm_nativeResolveFunction(
     jint *rp = rc > 0 ? (*env)->GetIntArrayElements(env, rks, NULL) : NULL;
     char *err = NULL;
     nanowasm_kmp_func_t *fn = nanowasm_kmp_resolve_func(
-        (nanowasm_kmp_instance_t *)(intptr_t)ih, name, (const int32_t *)pp, (size_t)pc,
+        (nanowasm_kmp_instance_t *)jni_handle_to_ptr(ih), name, (const int32_t *)pp, (size_t)pc,
         (const int32_t *)rp, (size_t)rc, &err
     );
     if (pp) (*env)->ReleaseIntArrayElements(env, pks, pp, JNI_ABORT);
     if (rp) (*env)->ReleaseIntArrayElements(env, rks, rp, JNI_ABORT);
     (*env)->ReleaseStringUTFChars(env, ename, name);
     if (!fn) { jni_throw(env, err); nanowasm_kmp_string_free(err); return 0; }
-    return (jlong)(intptr_t)fn;
+    return jni_ptr_to_handle(fn);
 }
 
 JNIEXPORT jlongArray JNICALL
@@ -656,7 +664,7 @@ Java_dev_brahmkshatriya_nanowasm_internal_NativeNanoWasm_nativeCallResolvedFunct
     JNIEnv *env, jclass cls, jlong fh, jlongArray arg_bits
 ) {
     (void)cls;
-    nanowasm_kmp_func_t *fn = (nanowasm_kmp_func_t *)(intptr_t)fh;
+    nanowasm_kmp_func_t *fn = (nanowasm_kmp_func_t *)jni_handle_to_ptr(fh);
     if (!fn) { jni_throw(env, "NanoWasm function is closed"); return NULL; }
     size_t ac = (size_t)(*env)->GetArrayLength(env, arg_bits);
     size_t rc = nanowasm_kmp_func_result_count(fn);
@@ -691,7 +699,7 @@ Java_dev_brahmkshatriya_nanowasm_internal_NativeNanoWasm_nativeCallResolvedFunct
 JNIEXPORT void JNICALL
 Java_dev_brahmkshatriya_nanowasm_internal_NativeNanoWasm_nativeGenericFunctionClose(
     JNIEnv *env, jclass cls, jlong fh
-) { (void)env; (void)cls; nanowasm_kmp_func_close((nanowasm_kmp_func_t *)(intptr_t)fh); }
+) { (void)env; (void)cls; nanowasm_kmp_func_close((nanowasm_kmp_func_t *)jni_handle_to_ptr(fh)); }
 
 JNIEXPORT jint JNICALL
 Java_dev_brahmkshatriya_nanowasm_internal_NativeNanoWasm_nativeMemorySize(
@@ -701,7 +709,7 @@ Java_dev_brahmkshatriya_nanowasm_internal_NativeNanoWasm_nativeMemorySize(
     const char *name = (*env)->GetStringUTFChars(env, ename, NULL);
     if (!name) return 0;
     size_t sz = 0; char *err = NULL;
-    int ok = nanowasm_kmp_memory_size((nanowasm_kmp_instance_t *)(intptr_t)ih, name, &sz, &err);
+    int ok = nanowasm_kmp_memory_size((nanowasm_kmp_instance_t *)jni_handle_to_ptr(ih), name, &sz, &err);
     (*env)->ReleaseStringUTFChars(env, ename, name);
     if (!ok) { jni_throw(env, err); nanowasm_kmp_string_free(err); return 0; }
     return (jint)sz;
@@ -718,7 +726,7 @@ Java_dev_brahmkshatriya_nanowasm_internal_NativeNanoWasm_nativeMemoryRead(
     jbyteArray out = (*env)->NewByteArray(env, len);
     jbyte *buf = (out && len > 0) ? (*env)->GetByteArrayElements(env, out, NULL) : NULL;
     char *err = NULL;
-    int ok = out && nanowasm_kmp_memory_read((nanowasm_kmp_instance_t *)(intptr_t)ih, name, (size_t)off, (uint8_t *)buf, (size_t)len, &err);
+    int ok = out && nanowasm_kmp_memory_read((nanowasm_kmp_instance_t *)jni_handle_to_ptr(ih), name, (size_t)off, (uint8_t *)buf, (size_t)len, &err);
     if (buf) (*env)->ReleaseByteArrayElements(env, out, buf, 0);
     (*env)->ReleaseStringUTFChars(env, ename, name);
     if (!ok) { if (out) (*env)->DeleteLocalRef(env, out); jni_throw(env, err); nanowasm_kmp_string_free(err); return NULL; }
@@ -736,7 +744,7 @@ Java_dev_brahmkshatriya_nanowasm_internal_NativeNanoWasm_nativeMemoryWrite(
     jsize len = (*env)->GetArrayLength(env, src);
     jbyte *buf = len > 0 ? (*env)->GetByteArrayElements(env, src, NULL) : NULL;
     char *err = NULL;
-    int ok = nanowasm_kmp_memory_write((nanowasm_kmp_instance_t *)(intptr_t)ih, name, (size_t)off, (const uint8_t *)buf, (size_t)len, &err);
+    int ok = nanowasm_kmp_memory_write((nanowasm_kmp_instance_t *)jni_handle_to_ptr(ih), name, (size_t)off, (const uint8_t *)buf, (size_t)len, &err);
     if (buf) (*env)->ReleaseByteArrayElements(env, src, buf, JNI_ABORT);
     (*env)->ReleaseStringUTFChars(env, ename, name);
     if (!ok) { jni_throw(env, err); nanowasm_kmp_string_free(err); }
@@ -747,14 +755,15 @@ Java_dev_brahmkshatriya_nanowasm_internal_NativeNanoWasm_nativeMemoryReadInto(
     JNIEnv *env, jclass cls, jlong ih, jstring ename, jint off, jbyteArray dst, jint dst_off, jint len
 ) {
     (void)cls;
-    if (off < 0 || dst_off < 0 || len < 0 || dst_off + len > (*env)->GetArrayLength(env, dst)) {
+    jsize arr_len = (*env)->GetArrayLength(env, dst);
+    if (off < 0 || dst_off < 0 || len < 0 || dst_off > arr_len || len > arr_len - dst_off) {
         jni_throw(env, "memory read range out of bounds"); return;
     }
     const char *name = (*env)->GetStringUTFChars(env, ename, NULL);
     if (!name) return;
     uint8_t *tmp = len > 0 ? (uint8_t *)malloc((size_t)len) : NULL;
     char *err = NULL;
-    int ok = (len == 0 || tmp) && nanowasm_kmp_memory_read((nanowasm_kmp_instance_t *)(intptr_t)ih, name, (size_t)off, tmp, (size_t)len, &err);
+    int ok = (len == 0 || tmp) && nanowasm_kmp_memory_read((nanowasm_kmp_instance_t *)jni_handle_to_ptr(ih), name, (size_t)off, tmp, (size_t)len, &err);
     if (ok && len > 0) (*env)->SetByteArrayRegion(env, dst, dst_off, len, (const jbyte *)tmp);
     free(tmp);
     (*env)->ReleaseStringUTFChars(env, ename, name);
@@ -766,7 +775,8 @@ Java_dev_brahmkshatriya_nanowasm_internal_NativeNanoWasm_nativeMemoryWriteFrom(
     JNIEnv *env, jclass cls, jlong ih, jstring ename, jint off, jbyteArray src, jint src_off, jint len
 ) {
     (void)cls;
-    if (off < 0 || src_off < 0 || len < 0 || src_off + len > (*env)->GetArrayLength(env, src)) {
+    jsize arr_len = (*env)->GetArrayLength(env, src);
+    if (off < 0 || src_off < 0 || len < 0 || src_off > arr_len || len > arr_len - src_off) {
         jni_throw(env, "memory write range out of bounds"); return;
     }
     const char *name = (*env)->GetStringUTFChars(env, ename, NULL);
@@ -774,7 +784,7 @@ Java_dev_brahmkshatriya_nanowasm_internal_NativeNanoWasm_nativeMemoryWriteFrom(
     uint8_t *tmp = len > 0 ? (uint8_t *)malloc((size_t)len) : NULL;
     if (tmp && len > 0) (*env)->GetByteArrayRegion(env, src, src_off, len, (jbyte *)tmp);
     char *err = NULL;
-    int ok = (len == 0 || tmp) && nanowasm_kmp_memory_write((nanowasm_kmp_instance_t *)(intptr_t)ih, name, (size_t)off, tmp, (size_t)len, &err);
+    int ok = (len == 0 || tmp) && nanowasm_kmp_memory_write((nanowasm_kmp_instance_t *)jni_handle_to_ptr(ih), name, (size_t)off, tmp, (size_t)len, &err);
     free(tmp);
     (*env)->ReleaseStringUTFChars(env, ename, name);
     if (!ok) { jni_throw(env, err); nanowasm_kmp_string_free(err); }
@@ -788,7 +798,7 @@ Java_dev_brahmkshatriya_nanowasm_internal_NativeNanoWasm_nativeCallerMemorySize(
     const char *name = (*env)->GetStringUTFChars(env, ename, NULL);
     if (!name) return 0;
     size_t sz = 0; char *err = NULL;
-    int ok = nanowasm_kmp_caller_memory_size((nanowasm_kmp_caller_t *)(intptr_t)ch, name, &sz, &err);
+    int ok = nanowasm_kmp_caller_memory_size((nanowasm_kmp_caller_t *)jni_handle_to_ptr(ch), name, &sz, &err);
     (*env)->ReleaseStringUTFChars(env, ename, name);
     if (!ok) { jni_throw(env, err); nanowasm_kmp_string_free(err); return 0; }
     return (jint)sz;
@@ -805,7 +815,7 @@ Java_dev_brahmkshatriya_nanowasm_internal_NativeNanoWasm_nativeCallerMemoryRead(
     jbyteArray out = (*env)->NewByteArray(env, len);
     jbyte *buf = (out && len > 0) ? (*env)->GetByteArrayElements(env, out, NULL) : NULL;
     char *err = NULL;
-    int ok = out && nanowasm_kmp_caller_memory_read((nanowasm_kmp_caller_t *)(intptr_t)ch, name, (size_t)off, (uint8_t *)buf, (size_t)len, &err);
+    int ok = out && nanowasm_kmp_caller_memory_read((nanowasm_kmp_caller_t *)jni_handle_to_ptr(ch), name, (size_t)off, (uint8_t *)buf, (size_t)len, &err);
     if (buf) (*env)->ReleaseByteArrayElements(env, out, buf, 0);
     (*env)->ReleaseStringUTFChars(env, ename, name);
     if (!ok) { if (out) (*env)->DeleteLocalRef(env, out); jni_throw(env, err); nanowasm_kmp_string_free(err); return NULL; }
@@ -823,7 +833,7 @@ Java_dev_brahmkshatriya_nanowasm_internal_NativeNanoWasm_nativeCallerMemoryWrite
     jsize len = (*env)->GetArrayLength(env, src);
     jbyte *buf = len > 0 ? (*env)->GetByteArrayElements(env, src, NULL) : NULL;
     char *err = NULL;
-    int ok = nanowasm_kmp_caller_memory_write((nanowasm_kmp_caller_t *)(intptr_t)ch, name, (size_t)off, (const uint8_t *)buf, (size_t)len, &err);
+    int ok = nanowasm_kmp_caller_memory_write((nanowasm_kmp_caller_t *)jni_handle_to_ptr(ch), name, (size_t)off, (const uint8_t *)buf, (size_t)len, &err);
     if (buf) (*env)->ReleaseByteArrayElements(env, src, buf, JNI_ABORT);
     (*env)->ReleaseStringUTFChars(env, ename, name);
     if (!ok) { jni_throw(env, err); nanowasm_kmp_string_free(err); }
@@ -837,7 +847,7 @@ Java_dev_brahmkshatriya_nanowasm_internal_NativeNanoWasm_nativeCallI32(
     const char *name = (*env)->GetStringUTFChars(env, ename, NULL);
     if (!name) return 0;
     int32_t res = 0; char *err = NULL;
-    int ok = nanowasm_kmp_call_i32_2((nanowasm_kmp_instance_t *)(intptr_t)h, name, a, b, &res, &err);
+    int ok = nanowasm_kmp_call_i32_2((nanowasm_kmp_instance_t *)jni_handle_to_ptr(h), name, a, b, &res, &err);
     (*env)->ReleaseStringUTFChars(env, ename, name);
     if (!ok) { jni_throw(env, err); nanowasm_kmp_string_free(err); return 0; }
     return (jint)res;
@@ -851,10 +861,10 @@ Java_dev_brahmkshatriya_nanowasm_internal_NativeNanoWasm_nativeResolveI32(
     const char *name = (*env)->GetStringUTFChars(env, ename, NULL);
     if (!name) return 0;
     char *err = NULL;
-    nanowasm_kmp_func_i32_2_t *fn = nanowasm_kmp_resolve_i32_2((nanowasm_kmp_instance_t *)(intptr_t)h, name, &err);
+    nanowasm_kmp_func_i32_2_t *fn = nanowasm_kmp_resolve_i32_2((nanowasm_kmp_instance_t *)jni_handle_to_ptr(h), name, &err);
     (*env)->ReleaseStringUTFChars(env, ename, name);
     if (!fn) { jni_throw(env, err); nanowasm_kmp_string_free(err); return 0; }
-    return (jlong)(intptr_t)fn;
+    return jni_ptr_to_handle(fn);
 }
 
 JNIEXPORT jint JNICALL
@@ -863,7 +873,7 @@ Java_dev_brahmkshatriya_nanowasm_internal_NativeNanoWasm_nativeCallResolvedI32(
 ) {
     (void)cls;
     int32_t res = 0; char *err = NULL;
-    int ok = nanowasm_kmp_func_i32_2_call_managed((nanowasm_kmp_func_i32_2_t *)(intptr_t)fh, a, b, &res, &err);
+    int ok = nanowasm_kmp_func_i32_2_call_managed((nanowasm_kmp_func_i32_2_t *)jni_handle_to_ptr(fh), a, b, &res, &err);
     if (!ok) { jni_throw(env, err); nanowasm_kmp_string_free(err); return 0; }
     return (jint)res;
 }
@@ -875,10 +885,10 @@ Java_dev_brahmkshatriya_nanowasm_internal_NativeNanoWasm_nativeCallResolvedI32As
     (void)cls;
     char *err = NULL;
     nanowasm_kmp_func_i32_2_future_t *fut = nanowasm_kmp_func_i32_2_call_async_start(
-        (nanowasm_kmp_func_i32_2_t *)(intptr_t)fh, a, b, &err
+        (nanowasm_kmp_func_i32_2_t *)jni_handle_to_ptr(fh), a, b, &err
     );
     if (!fut) { jni_throw(env, err); nanowasm_kmp_string_free(err); return 0; }
-    return (jlong)(intptr_t)fut;
+    return jni_ptr_to_handle(fut);
 }
 
 JNIEXPORT jlong JNICALL
@@ -887,7 +897,7 @@ Java_dev_brahmkshatriya_nanowasm_internal_NativeNanoWasm_nativeCallResolvedI32As
 ) {
     (void)cls;
     int32_t res = 0; char *err = NULL;
-    int st = nanowasm_kmp_func_i32_2_call_async_poll((nanowasm_kmp_func_i32_2_future_t *)(intptr_t)futh, &res, &err);
+    int st = nanowasm_kmp_func_i32_2_call_async_poll((nanowasm_kmp_func_i32_2_future_t *)jni_handle_to_ptr(futh), &res, &err);
     if (st < 0) { jni_throw(env, err); nanowasm_kmp_string_free(err); return 0; }
     if (st == 0) return INT64_MIN;
     return (jlong)res;
@@ -900,7 +910,7 @@ Java_dev_brahmkshatriya_nanowasm_internal_NativeNanoWasm_nativeCallResolvedI32As
     (void)cls;
     int32_t res = 0; char *err = NULL;
     int st = nanowasm_kmp_func_i32_2_call_async_wait(
-        (nanowasm_kmp_func_i32_2_future_t *)(intptr_t)futh,
+        (nanowasm_kmp_func_i32_2_future_t *)jni_handle_to_ptr(futh),
         (int32_t)timeoutMs,
         &res,
         &err
@@ -913,36 +923,36 @@ Java_dev_brahmkshatriya_nanowasm_internal_NativeNanoWasm_nativeCallResolvedI32As
 JNIEXPORT void JNICALL
 Java_dev_brahmkshatriya_nanowasm_internal_NativeNanoWasm_nativeCallResolvedI32AsyncClose(
     JNIEnv *env, jclass cls, jlong futh
-) { (void)env; (void)cls; nanowasm_kmp_func_i32_2_call_async_close((nanowasm_kmp_func_i32_2_future_t *)(intptr_t)futh); }
+) { (void)env; (void)cls; nanowasm_kmp_func_i32_2_call_async_close((nanowasm_kmp_func_i32_2_future_t *)jni_handle_to_ptr(futh)); }
 
 JNIEXPORT void JNICALL
 Java_dev_brahmkshatriya_nanowasm_internal_NativeNanoWasm_nativeFunctionClose(
     JNIEnv *env, jclass cls, jlong fh
-) { (void)env; (void)cls; nanowasm_kmp_func_i32_2_close((nanowasm_kmp_func_i32_2_t *)(intptr_t)fh); }
+) { (void)env; (void)cls; nanowasm_kmp_func_i32_2_close((nanowasm_kmp_func_i32_2_t *)jni_handle_to_ptr(fh)); }
 
 JNIEXPORT void JNICALL
 Java_dev_brahmkshatriya_nanowasm_internal_NativeNanoWasm_nativeSetDeadlinePaused(
     JNIEnv *env, jclass cls, jlong h, jboolean paused
-) { (void)env; (void)cls; nanowasm_kmp_instance_set_deadline_paused((nanowasm_kmp_instance_t *)(intptr_t)h, paused == JNI_TRUE); }
+) { (void)env; (void)cls; nanowasm_kmp_instance_set_deadline_paused((nanowasm_kmp_instance_t *)jni_handle_to_ptr(h), paused == JNI_TRUE); }
 
 JNIEXPORT void JNICALL
 Java_dev_brahmkshatriya_nanowasm_internal_NativeNanoWasm_nativeInterrupt(
     JNIEnv *env, jclass cls, jlong h
-) { (void)env; (void)cls; nanowasm_kmp_instance_interrupt((nanowasm_kmp_instance_t *)(intptr_t)h); }
+) { (void)env; (void)cls; nanowasm_kmp_instance_interrupt((nanowasm_kmp_instance_t *)jni_handle_to_ptr(h)); }
 
 JNIEXPORT void JNICALL
 Java_dev_brahmkshatriya_nanowasm_internal_NativeNanoWasm_nativeClearInterrupt(
     JNIEnv *env, jclass cls, jlong h
-) { (void)env; (void)cls; nanowasm_kmp_instance_clear_interrupt((nanowasm_kmp_instance_t *)(intptr_t)h); }
+) { (void)env; (void)cls; nanowasm_kmp_instance_clear_interrupt((nanowasm_kmp_instance_t *)jni_handle_to_ptr(h)); }
 
 JNIEXPORT void JNICALL
 Java_dev_brahmkshatriya_nanowasm_internal_NativeNanoWasm_nativeGc(
     JNIEnv *env, jclass cls, jlong h
-) { (void)env; (void)cls; nanowasm_kmp_instance_gc((nanowasm_kmp_instance_t *)(intptr_t)h); }
+) { (void)env; (void)cls; nanowasm_kmp_instance_gc((nanowasm_kmp_instance_t *)jni_handle_to_ptr(h)); }
 
 JNIEXPORT void JNICALL
 Java_dev_brahmkshatriya_nanowasm_internal_NativeNanoWasm_nativeClose(
     JNIEnv *env, jclass cls, jlong h
-) { (void)env; (void)cls; nanowasm_kmp_close((nanowasm_kmp_instance_t *)(intptr_t)h); }
+) { (void)env; (void)cls; nanowasm_kmp_close((nanowasm_kmp_instance_t *)jni_handle_to_ptr(h)); }
 
 #endif /* __ANDROID__ || NANOWASM_KMP_JNI */

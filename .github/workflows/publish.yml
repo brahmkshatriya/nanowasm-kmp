@@ -190,7 +190,7 @@ jobs:
           retention-days: 7
 
   android:
-    name: Build and package Android ARM64 + x86_64 AARs
+    name: Build and package Android AARs (all ABIs)
     needs: prepare
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -214,14 +214,10 @@ jobs:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/29.0.14206865
         run: |
           set -euo pipefail
-          bash lib/src/native/build.sh android-arm64 &
-          p1=$!
-          bash lib/src/native/build.sh android-x86_64 &
-          p2=$!
-          wait "$p1"
-          wait "$p2"
-          test -s lib/build/generated/jniLibs/arm64-v8a/libnanowasm_kmp.so
-          test -s lib/build/generated/jniLibs/x86_64/libnanowasm_kmp.so
+          bash lib/src/native/build.sh android-all
+          for abi in arm64-v8a armeabi-v7a x86 x86_64 riscv64; do
+            test -s "lib/build/generated/jniLibs/$abi/libnanowasm_kmp.so"
+          done
           repository="$GITHUB_WORKSPACE/release/android-repository"
           rm -rf "$repository"
           export NANOWASM_MAVEN_REPOSITORY="$repository"
@@ -235,7 +231,13 @@ jobs:
           import sys, zipfile
           with zipfile.ZipFile(sys.argv[1]) as z:
               names=set(z.namelist())
-          required={"jni/x86_64/libnanowasm_kmp.so","jni/arm64-v8a/libnanowasm_kmp.so"}
+          required={
+              "jni/arm64-v8a/libnanowasm_kmp.so",
+              "jni/armeabi-v7a/libnanowasm_kmp.so",
+              "jni/x86/libnanowasm_kmp.so",
+              "jni/x86_64/libnanowasm_kmp.so",
+              "jni/riscv64/libnanowasm_kmp.so",
+          }
           missing=required-names
           if missing: raise SystemExit(f"missing Android JNI payloads: {sorted(missing)}")
           PY

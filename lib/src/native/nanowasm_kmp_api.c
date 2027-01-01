@@ -290,6 +290,12 @@ static void async_executor_main(void *arg) {
     nw_mutex_unlock(inst->async_mu);
 }
 
+static size_t clamp_i64_to_size(int64_t v) {
+    if (v <= 0) return 0;
+    if ((uint64_t)v > (uint64_t)SIZE_MAX) return SIZE_MAX;
+    return (size_t)v;
+}
+
 static NwLimits translate_limits(const nanowasm_kmp_limits_t *l) {
     NwLimits out;
     memset(&out, 0, sizeof(out));
@@ -305,9 +311,9 @@ static NwLimits translate_limits(const nanowasm_kmp_limits_t *l) {
     out.fuel = l->fuel;
     out.max_execution_millis = l->max_execution_millis > 0 ? (uint64_t)l->max_execution_millis : 0;
     out.max_table_elements = l->max_table_elements > 0 ? (uint64_t)l->max_table_elements : 0;
-    out.max_host_call_bytes = l->max_host_call_bytes > 0 ? (size_t)l->max_host_call_bytes : 0;
+    out.max_host_call_bytes = clamp_i64_to_size(l->max_host_call_bytes);
     out.max_output_bytes = l->max_output_bytes > 0 ? (uint64_t)l->max_output_bytes : 0;
-    out.max_http_response_bytes = l->max_http_response_bytes > 0 ? (size_t)l->max_http_response_bytes : 0;
+    out.max_http_response_bytes = clamp_i64_to_size(l->max_http_response_bytes);
     out.max_wasi_poll_millis = l->max_wasi_poll_millis > 0 ? (uint64_t)l->max_wasi_poll_millis : 0;
     return out;
 }

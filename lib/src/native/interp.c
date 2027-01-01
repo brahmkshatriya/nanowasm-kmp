@@ -266,7 +266,7 @@ static const InterpFunc *interp_prepare_func(NwVM *vm, uint32_t func_id) {
         uint32_t op_pc = pos;
         uint8_t op = fn->code[pos++];
         if (op == 0x02 || op == 0x03 || op == 0x04 || op == 0x1F) {
-            if (sc_sp >= 512u) { err = 1; break; }
+            if (sc_sp >= 4096u) { err = 1; break; }
             uint8_t rk = rd_blocktype(vm, mod, fn->code, &pos, end, &err);
             uint32_t coff = fn->clause_count, ccnt = 0;
             if (op == 0x1F) {
@@ -1317,93 +1317,95 @@ static void interp_exec_misc(NwVM *vm, InterpFrame *fr, uint32_t *vsp) {
     }
 }
 
-int nw_exec_enter(NwVM *vm, uint32_t func_id, const uint64_t *args, size_t arg_count, uint64_t *res_out) {
+#if defined(__GNUC__) || defined(__clang__)
+#define NW_NOINLINE __attribute__((noinline))
+#else
+#define NW_NOINLINE
+#endif
+
+static NW_NOINLINE void interp_handle_exn(
+    NwVM *vm,
+    volatile uint32_t *fsp_p,
+    volatile uint32_t *vsp_p,
+    volatile uint32_t *csp_p,
+    volatile uint32_t *ssp_p
+) {
     NwInterpState *is = vm->interp;
-    if (!is) return 0;
+    uint32_t fsp = *fsp_p;
+    uint32_t vsp = *vsp_p;
+    uint32_t csp = *csp_p;
+    uint32_t ssp = *ssp_p;
 
-    volatile uint32_t fsp = 0, vsp = 0, csp = 0, ssp = 0;
-    vm->interp_active = 1;
+    /* Caught Wasm exception: unwind interpreter stacks to catching frame & control block */
+    uint32_t target_fidx = is->unwind_frame_idx;
+    for (uint32_t i = fsp; i > target_fidx + 1u; i--) {
+        InterpFrame *dead = &is->frames[i - 1u];
+        reset_gc_top(vm, dead, 0);
+    }
+    fsp = target_fidx + 1u;
+    InterpFrame *fr = &is->frames[target_fidx];
+    uint32_t tgt_abs = fr->ctrl_base + is->unwind_target_ctrl;
+    InterpActiveCtrl tgt = is->ctrls[tgt_abs];
+    ssp = fr->scalar_base + fr->fn->n_scalar_locals;
+    vsp = tgt.entry_vsp;
+    reset_gc_top(vm, fr, tgt.entry_gtop);
+    fr->exn_depth = tgt.entry_exn_depth;
 
-    int jmp = setjmp(vm->interp_trap_jmp);
-    if (jmp == 0) {
-        if (vm->func_offs[func_id] != 0) {
-            const NwHostSlot *hs = &vm->host_slots[vm->func_offs[func_id] - 1u];
-            uint64_t raw[16] = {0};
-            for (size_t i = 0; i < arg_count && i < 16; i++) raw[i] = args[i];
-            uint64_t r = hs->is_custom
-                ? nw_host_invoke_custom(vm, hs->custom_idx, raw)
-                : (uint64_t)(uint32_t)hs->builtin_fn(vm, raw);
-            if (res_out) *res_out = r;
-            vm->interp_active = 0;
-            return 1;
-        }
-        uint32_t lf = 0, lv = 0, lc = 0, ls = 0;
-        push_frame_from_args(vm, func_id, &lf, &lv, &lc, &ls, 0, args, arg_count, 1);
-        fsp = lf; vsp = lv; csp = lc; ssp = ls;
-    } else if (jmp == INTERP_JMP_EXN) {
-        /* Caught Wasm exception: unwind interpreter stacks to catching frame & control block */
-        uint32_t target_fidx = is->unwind_frame_idx;
-        for (uint32_t i = fsp; i > target_fidx + 1u; i--) {
-            InterpFrame *dead = &is->frames[i - 1u];
-            reset_gc_top(vm, dead, 0);
-        }
-        fsp = target_fidx + 1u;
-        InterpFrame *fr = &is->frames[target_fidx];
-        uint32_t tgt_abs = fr->ctrl_base + is->unwind_target_ctrl;
-        InterpActiveCtrl tgt = is->ctrls[tgt_abs];
-        ssp = fr->scalar_base + fr->fn->n_scalar_locals;
-        vsp = tgt.entry_vsp;
-        reset_gc_top(vm, fr, tgt.entry_gtop);
-        fr->exn_depth = tgt.entry_exn_depth;
+    uint32_t lv = vsp;
+    if (is->unwind_catch_kind == 0) {
+        if (is->unwind_has_payload) push_ref(vm, fr, &lv, vm->caught_val0);
+    } else if (is->unwind_catch_kind == 1) {
+        if (is->unwind_has_payload) push_ref(vm, fr, &lv, vm->caught_val0);
+        push_ref(vm, fr, &lv, vm->caught_val1);
+    } else if (is->unwind_catch_kind == 3) {
+        push_ref(vm, fr, &lv, vm->caught_val0);
+    }
+    vsp = lv;
 
-        uint32_t lv = vsp;
-        if (is->unwind_catch_kind == 0) {
-            if (is->unwind_has_payload) push_ref(vm, fr, &lv, vm->caught_val0);
-        } else if (is->unwind_catch_kind == 1) {
-            if (is->unwind_has_payload) push_ref(vm, fr, &lv, vm->caught_val0);
-            push_ref(vm, fr, &lv, vm->caught_val1);
-        } else if (is->unwind_catch_kind == 3) {
-            push_ref(vm, fr, &lv, vm->caught_val0);
+    if (tgt.kind == CTRL_FUNC) {
+        uint64_t r = (tgt.res_kind != NW_VAL_VOID) ? pop_val(vm, fr, &lv, NULL) : 0;
+        vsp = fr->vsp_base; csp = fr->ctrl_base; ssp = fr->scalar_base;
+        reset_gc_top(vm, fr, 0);
+        uint8_t rk = fr->fn->ret_kind, exp = fr->caller_expects_ret;
+        fsp--;
+        if (fsp > 0 && exp && rk != NW_VAL_VOID) {
+            InterpFrame *caller = &is->frames[fsp - 1u];
+            uint32_t cv = vsp;
+            if (rk == NW_VAL_REF) push_ref(vm, caller, &cv, (uint32_t)r);
+            else push_scalar(vm, &cv, rk, r);
+            vsp = cv;
+        } else if (fsp == 0 && rk != NW_VAL_VOID) {
+            uint32_t cv = vsp;
+            push_scalar(vm, &cv, rk, r);
+            vsp = cv;
         }
-        vsp = lv;
-
-        if (tgt.kind == CTRL_FUNC) {
-            uint64_t r = (tgt.res_kind != NW_VAL_VOID) ? pop_val(vm, fr, &lv, NULL) : 0;
-            vsp = fr->vsp_base; csp = fr->ctrl_base; ssp = fr->scalar_base;
-            reset_gc_top(vm, fr, 0);
-            uint8_t rk = fr->fn->ret_kind, exp = fr->caller_expects_ret;
-            fsp--;
-            if (fsp > 0 && exp && rk != NW_VAL_VOID) {
-                InterpFrame *caller = &is->frames[fsp - 1u];
-                uint32_t cv = vsp;
-                if (rk == NW_VAL_REF) push_ref(vm, caller, &cv, (uint32_t)r);
-                else push_scalar(vm, &cv, rk, r);
-                vsp = cv;
-            } else if (fsp == 0 && rk != NW_VAL_VOID) {
-                uint32_t cv = vsp;
-                push_scalar(vm, &cv, rk, r);
-                vsp = cv;
-            }
-        } else if (tgt.kind == CTRL_LOOP) {
-            csp = tgt_abs + 1u;
-            fr->cur_entry_vsp = tgt.entry_vsp;
-            fr->pc = tgt.loop_pc;
-        } else {
-            csp = tgt_abs;
-            fr->cur_entry_vsp = (csp > fr->ctrl_base) ? is->ctrls[csp - 1u].entry_vsp : fr->vsp_base;
-            fr->pc = tgt.end_pc;
-        }
+    } else if (tgt.kind == CTRL_LOOP) {
+        csp = tgt_abs + 1u;
+        fr->cur_entry_vsp = tgt.entry_vsp;
+        fr->pc = tgt.loop_pc;
     } else {
-        /* Trap! */
-        for (uint32_t i = fsp; i > 0; i--) reset_gc_top(vm, &is->frames[i - 1u], 0);
-        vm->interp_active = 0;
-        return 0;
+        csp = tgt_abs;
+        fr->cur_entry_vsp = (csp > fr->ctrl_base) ? is->ctrls[csp - 1u].entry_vsp : fr->vsp_base;
+        fr->pc = tgt.end_pc;
     }
 
-    /* Main execution loop */
-    uint32_t lf = fsp, lv = vsp, lc = csp, ls = ssp;
+    *fsp_p = fsp;
+    *vsp_p = vsp;
+    *csp_p = csp;
+    *ssp_p = ssp;
+}
+
+static NW_NOINLINE void interp_run_loop(
+    NwVM *vm,
+    volatile uint32_t *fsp_p,
+    volatile uint32_t *vsp_p,
+    volatile uint32_t *csp_p,
+    volatile uint32_t *ssp_p
+) {
+    NwInterpState *is = vm->interp;
+    uint32_t lf = *fsp_p, lv = *vsp_p, lc = *csp_p, ls = *ssp_p;
     while (lf > 0) {
-        fsp = lf; vsp = lv; csp = lc; ssp = ls;
+        *fsp_p = lf; *vsp_p = lv; *csp_p = lc; *ssp_p = ls;
         InterpFrame *fr = &is->frames[lf - 1u];
         const InterpFunc *fn = fr->fn;
         const uint8_t *code = fn->code;
@@ -1528,12 +1530,12 @@ int nw_exec_enter(NwVM *vm, uint32_t func_id, const uint64_t *args, size_t arg_c
                 if (gtid >= vm->tag_count) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
                 const NwCanonType *tt = &vm->types[vm->tag_types[gtid]];
                 uint32_t pl = (tt->count > 0) ? pop_ref(vm, fr, &lv) : NW_REF_NULL;
-                fsp = lf; vsp = lv; csp = lc; ssp = ls;
+                *fsp_p = lf; *vsp_p = lv; *csp_p = lc; *ssp_p = ls;
                 nw_vm_throw(vm, gtid, pl, cur_gc_sp(vm, fr));
             }
             case 0x0A: {
                 uint32_t exn = pop_ref(vm, fr, &lv);
-                fsp = lf; vsp = lv; csp = lc; ssp = ls;
+                *fsp_p = lf; *vsp_p = lv; *csp_p = lc; *ssp_p = ls;
                 nw_vm_throw_ref(vm, exn);
             }
             case 0x0C: {
@@ -1748,9 +1750,65 @@ int nw_exec_enter(NwVM *vm, uint32_t func_id, const uint64_t *args, size_t arg_c
                 break;
         }
     }
+    *fsp_p = lf;
+    *vsp_p = lv;
+    *csp_p = lc;
+    *ssp_p = ls;
+}
+
+static NW_NOINLINE int interp_enter_initial(
+    NwVM *vm,
+    uint32_t func_id,
+    const uint64_t *args,
+    size_t arg_count,
+    uint64_t *res_out,
+    volatile uint32_t *fsp_p,
+    volatile uint32_t *vsp_p,
+    volatile uint32_t *csp_p,
+    volatile uint32_t *ssp_p
+) {
+    if (vm->func_offs[func_id] != 0) {
+        const NwHostSlot *hs = &vm->host_slots[vm->func_offs[func_id] - 1u];
+        uint64_t raw[16] = {0};
+        for (size_t i = 0; i < arg_count && i < 16; i++) raw[i] = args[i];
+        uint64_t r = hs->is_custom
+            ? nw_host_invoke_custom(vm, hs->custom_idx, raw)
+            : (uint64_t)(uint32_t)hs->builtin_fn(vm, raw);
+        if (res_out) *res_out = r;
+        return 1;
+    }
+    uint32_t lf = 0, lv = 0, lc = 0, ls = 0;
+    push_frame_from_args(vm, func_id, &lf, &lv, &lc, &ls, 0, args, arg_count, 1);
+    *fsp_p = lf; *vsp_p = lv; *csp_p = lc; *ssp_p = ls;
+    return 0;
+}
+
+int nw_exec_enter(NwVM *vm, uint32_t func_id, const uint64_t *args, size_t arg_count, uint64_t *res_out) {
+    NwInterpState *is = vm->interp;
+    if (!is) return 0;
+
+    volatile uint32_t fsp = 0, vsp = 0, csp = 0, ssp = 0;
+    vm->interp_active = 1;
+
+    int jmp = setjmp(vm->interp_trap_jmp);
+    if (jmp == 0) {
+        if (interp_enter_initial(vm, func_id, args, arg_count, res_out, &fsp, &vsp, &csp, &ssp)) {
+            vm->interp_active = 0;
+            return 1;
+        }
+    } else if (jmp == INTERP_JMP_EXN) {
+        interp_handle_exn(vm, &fsp, &vsp, &csp, &ssp);
+    } else {
+        /* Trap! */
+        for (uint32_t i = fsp; i > 0; i--) reset_gc_top(vm, &is->frames[i - 1u], 0);
+        vm->interp_active = 0;
+        return 0;
+    }
+
+    interp_run_loop(vm, &fsp, &vsp, &csp, &ssp);
 
     if (res_out) {
-        *res_out = (lv > 0) ? is->vals[0].val : 0ULL;
+        *res_out = (vsp > 0) ? is->vals[0].val : 0ULL;
     }
     vm->interp_active = 0;
     return 1;

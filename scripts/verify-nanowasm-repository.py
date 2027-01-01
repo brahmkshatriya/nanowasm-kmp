@@ -234,7 +234,13 @@ def main() -> None:
     android_dir = coordinate_dir(repository, BASE_GROUP, "lib-android", version)
     require_zip_entries(
         android_dir / f"lib-android-{version}.aar",
-        {"jni/arm64-v8a/libnanowasm_kmp.so", "jni/x86_64/libnanowasm_kmp.so"},
+        {
+            "jni/arm64-v8a/libnanowasm_kmp.so",
+            "jni/armeabi-v7a/libnanowasm_kmp.so",
+            "jni/x86/libnanowasm_kmp.so",
+            "jni/x86_64/libnanowasm_kmp.so",
+            "jni/riscv64/libnanowasm_kmp.so",
+        },
     )
 
     jvm_dir = coordinate_dir(repository, BASE_GROUP, "lib-jvm", version)
