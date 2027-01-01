@@ -400,7 +400,6 @@ class NanoWasmExtensionCall(
         muxCalls.remove(callId)
         if (muxCalls.isEmpty() && state != PENDING) {
             transferWindow.release()
-            dispatcher.reset()
         }
         return 0
     }
@@ -622,7 +621,6 @@ class NanoWasmExtensionCall(
                 scheduled.removeAll { it.disposed || it.dueAtMillis <= virtualTimeMillis }
                 due.forEach { task -> if (!task.disposed) task.action() }
             }
-            runReady()
         }
 
         fun nextWakeMillis(): Int {
