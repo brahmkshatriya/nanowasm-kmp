@@ -19,10 +19,21 @@
 #define INTERP_MAX_CALL_DEPTH 2048u
 #define INTERP_JMP_EXN        (-1)
 
+#if defined(__GNUC__) || defined(__clang__)
+#define NW_NOINLINE    __attribute__((noinline))
+#define NW_LIKELY(x)   __builtin_expect(!!(x), 1)
+#define NW_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define NW_NOINLINE
+#define NW_LIKELY(x)   (x)
+#define NW_UNLIKELY(x) (x)
+#endif
+
 enum { CTRL_FUNC = 0, CTRL_BLOCK = 1, CTRL_LOOP = 2, CTRL_IF = 3, CTRL_TRY = 4 };
 
 typedef struct {
     uint32_t open_pc;
+    uint32_t body_pc;
     uint32_t else_pc;
     uint32_t end_pc;
     uint32_t clause_off;
@@ -109,7 +120,7 @@ struct NwInterpState {
 
 /* ---------- LEB128 Helpers ---------- */
 
-static inline uint32_t rd_uleb32(const uint8_t *c, uint32_t *p, uint32_t end, int *err) {
+static NW_NOINLINE uint32_t rd_uleb32_slow(const uint8_t *c, uint32_t *p, uint32_t end, int *err) {
     uint32_t r = 0; unsigned s = 0;
     for (int i = 0; i < 5; i++) {
         if (*p >= end) { *err = 1; return 0; }
@@ -121,7 +132,16 @@ static inline uint32_t rd_uleb32(const uint8_t *c, uint32_t *p, uint32_t end, in
     *err = 1; return 0;
 }
 
-static inline int32_t rd_sleb32(const uint8_t *c, uint32_t *p, uint32_t end, int *err) {
+static inline uint32_t rd_uleb32(const uint8_t *c, uint32_t *p, uint32_t end, int *err) {
+    uint32_t pos = *p;
+    if (NW_LIKELY(pos < end)) {
+        uint8_t b = c[pos];
+        if (NW_LIKELY(b < 0x80u)) { *p = pos + 1u; return b; }
+    }
+    return rd_uleb32_slow(c, p, end, err);
+}
+
+static NW_NOINLINE int32_t rd_sleb32_slow(const uint8_t *c, uint32_t *p, uint32_t end, int *err) {
     uint32_t r = 0; unsigned s = 0;
     for (int i = 0; i < 5; i++) {
         if (*p >= end) { *err = 1; return 0; }
@@ -132,7 +152,19 @@ static inline int32_t rd_sleb32(const uint8_t *c, uint32_t *p, uint32_t end, int
     *err = 1; return 0;
 }
 
-static inline int64_t rd_sleb64(const uint8_t *c, uint32_t *p, uint32_t end, int *err) {
+static inline int32_t rd_sleb32(const uint8_t *c, uint32_t *p, uint32_t end, int *err) {
+    uint32_t pos = *p;
+    if (NW_LIKELY(pos < end)) {
+        uint8_t b = c[pos];
+        if (NW_LIKELY(b < 0x80u)) {
+            *p = pos + 1u;
+            return (b & 0x40u) ? (int32_t)((uint32_t)b | ~0x7Fu) : (int32_t)b;
+        }
+    }
+    return rd_sleb32_slow(c, p, end, err);
+}
+
+static NW_NOINLINE int64_t rd_sleb64_slow(const uint8_t *c, uint32_t *p, uint32_t end, int *err) {
     uint64_t r = 0; unsigned s = 0;
     for (int i = 0; i < 10; i++) {
         if (*p >= end) { *err = 1; return 0; }
@@ -141,6 +173,18 @@ static inline int64_t rd_sleb64(const uint8_t *c, uint32_t *p, uint32_t end, int
         if (!(b & 0x80u)) { if (s < 64 && (b & 0x40u)) r |= (~0ULL << s); return (int64_t)r; }
     }
     *err = 1; return 0;
+}
+
+static inline int64_t rd_sleb64(const uint8_t *c, uint32_t *p, uint32_t end, int *err) {
+    uint32_t pos = *p;
+    if (NW_LIKELY(pos < end)) {
+        uint8_t b = c[pos];
+        if (NW_LIKELY(b < 0x80u)) {
+            *p = pos + 1u;
+            return (b & 0x40u) ? (int64_t)((uint64_t)b | ~0x7FULL) : (int64_t)b;
+        }
+    }
+    return rd_sleb64_slow(c, p, end, err);
 }
 
 static uint8_t rd_valtype(const uint8_t *c, uint32_t *p, uint32_t end, int *err) {
@@ -318,7 +362,7 @@ static const InterpFunc *interp_prepare_func(NwVM *vm, uint32_t func_id) {
             }
             uint32_t eidx = fn->ctrl_count++;
             fn->ctrls[eidx] = (InterpCtrlEntry){
-                op_pc, 0, 0, coff, (uint16_t)ccnt,
+                op_pc, pos, 0, 0, coff, (uint16_t)ccnt,
                 op == 0x02 ? CTRL_BLOCK : (op == 0x03 ? CTRL_LOOP : (op == 0x04 ? CTRL_IF : CTRL_TRY)),
                 rk
             };
@@ -397,12 +441,13 @@ static const InterpFunc *interp_prepare_func(NwVM *vm, uint32_t func_id) {
     return fn;
 }
 
-static const InterpCtrlEntry *find_ctrl_entry(const InterpFunc *fn, uint32_t open_pc) {
+static inline const InterpCtrlEntry *find_ctrl_entry(const InterpFunc *fn, uint32_t open_pc) {
     uint32_t lo = 0, hi = fn->ctrl_count;
+    const InterpCtrlEntry *ctrls = fn->ctrls;
     while (lo < hi) {
-        uint32_t mid = lo + (hi - lo) / 2u;
-        uint32_t k = fn->ctrls[mid].open_pc;
-        if (k == open_pc) return &fn->ctrls[mid];
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        uint32_t k = ctrls[mid].open_pc;
+        if (k == open_pc) return &ctrls[mid];
         if (k < open_pc) lo = mid + 1u;
         else hi = mid;
     }
@@ -411,32 +456,37 @@ static const InterpCtrlEntry *find_ctrl_entry(const InterpFunc *fn, uint32_t ope
 
 /* ---------- Stack Capacity Helpers ---------- */
 
-static void ensure_vals(NwVM *vm, uint32_t need) {
+static NW_NOINLINE void grow_vals(NwVM *vm, uint32_t need) {
     if (need > 65536u) nw_vm_trap(vm, NW_TRAP_STACK_OVERFLOW);
     NwInterpState *is = vm->interp;
-    if (need <= is->val_cap) return;
-    uint32_t nc = is->val_cap ? is->val_cap * 2u : 1024u;
+    uint32_t nc = is->val_cap ? is->val_cap * 2u : 4096u;
     while (nc < need) nc *= 2u;
     InterpVal *nv = (InterpVal *)realloc(is->vals, nc * sizeof(InterpVal));
     if (!nv) nw_vm_trap(vm, NW_TRAP_OOM);
     is->vals = nv; is->val_cap = nc;
 }
 
-static void ensure_scalars(NwVM *vm, uint32_t need) {
+static inline void ensure_vals(NwVM *vm, uint32_t need) {
+    if (NW_UNLIKELY(need > vm->interp->val_cap)) grow_vals(vm, need);
+}
+
+static NW_NOINLINE void grow_scalars(NwVM *vm, uint32_t need) {
     if (need > 131072u) nw_vm_trap(vm, NW_TRAP_STACK_OVERFLOW);
     NwInterpState *is = vm->interp;
-    if (need <= is->scalar_cap) return;
-    uint32_t nc = is->scalar_cap ? is->scalar_cap * 2u : 1024u;
+    uint32_t nc = is->scalar_cap ? is->scalar_cap * 2u : 4096u;
     while (nc < need) nc *= 2u;
     uint64_t *ns = (uint64_t *)realloc(is->scalars, nc * sizeof(uint64_t));
     if (!ns) nw_vm_trap(vm, NW_TRAP_OOM);
     is->scalars = ns; is->scalar_cap = nc;
 }
 
-static void ensure_ctrls(NwVM *vm, uint32_t need) {
+static inline void ensure_scalars(NwVM *vm, uint32_t need) {
+    if (NW_UNLIKELY(need > vm->interp->scalar_cap)) grow_scalars(vm, need);
+}
+
+static NW_NOINLINE void grow_ctrls(NwVM *vm, uint32_t need) {
     if (need > 16384u) nw_vm_trap(vm, NW_TRAP_STACK_OVERFLOW);
     NwInterpState *is = vm->interp;
-    if (need <= is->ctrl_cap) return;
     uint32_t nc = is->ctrl_cap ? is->ctrl_cap * 2u : 512u;
     while (nc < need) nc *= 2u;
     InterpActiveCtrl *nc_arr = (InterpActiveCtrl *)realloc(is->ctrls, nc * sizeof(InterpActiveCtrl));
@@ -444,10 +494,13 @@ static void ensure_ctrls(NwVM *vm, uint32_t need) {
     is->ctrls = nc_arr; is->ctrl_cap = nc;
 }
 
-static void ensure_frames(NwVM *vm, uint32_t need) {
+static inline void ensure_ctrls(NwVM *vm, uint32_t need) {
+    if (NW_UNLIKELY(need > vm->interp->ctrl_cap)) grow_ctrls(vm, need);
+}
+
+static NW_NOINLINE void grow_frames(NwVM *vm, uint32_t need) {
     NwInterpState *is = vm->interp;
     if (need > INTERP_MAX_CALL_DEPTH) nw_vm_trap(vm, NW_TRAP_STACK_OVERFLOW);
-    if (need <= is->frame_cap) return;
     uint32_t nc = is->frame_cap ? is->frame_cap * 2u : 128u;
     while (nc < need) nc *= 2u;
     InterpFrame *nf = (InterpFrame *)realloc(is->frames, nc * sizeof(InterpFrame));
@@ -455,30 +508,48 @@ static void ensure_frames(NwVM *vm, uint32_t need) {
     is->frames = nf; is->frame_cap = nc;
 }
 
+static inline void ensure_frames(NwVM *vm, uint32_t need) {
+    if (NW_UNLIKELY(need > vm->interp->frame_cap)) grow_frames(vm, need);
+}
+
 static inline uint32_t gc_stack_cap(const NwVM *vm) {
     return (uint32_t)(vm->gc_stack_limit - vm->gc_stack_base);
 }
 
 static inline void push_scalar(NwVM *vm, uint32_t *vsp, uint8_t kind, uint64_t val) {
-    ensure_vals(vm, *vsp + 1u);
-    vm->interp->vals[(*vsp)++] = (InterpVal){ val, 0, kind };
+    uint32_t sp = *vsp;
+    ensure_vals(vm, sp + 1u);
+    InterpVal *dst = &vm->interp->vals[sp];
+    dst->val = val;
+    dst->gc_slot = 0;
+    dst->kind = kind;
+    *vsp = sp + 1u;
 }
 
 static inline void push_ref(NwVM *vm, InterpFrame *fr, uint32_t *vsp, uint32_t ref) {
     uint32_t abs_slot = fr->gc_base_idx + fr->gc_top;
-    if (abs_slot >= gc_stack_cap(vm)) nw_vm_trap(vm, NW_TRAP_STACK_OVERFLOW);
+    if (NW_UNLIKELY(abs_slot >= gc_stack_cap(vm))) nw_vm_trap(vm, NW_TRAP_STACK_OVERFLOW);
     vm->gc_stack_base[abs_slot] = ref;
-    ensure_vals(vm, *vsp + 1u);
-    vm->interp->vals[(*vsp)++] = (InterpVal){ 0, fr->gc_top++, NW_VAL_REF };
+    uint32_t sp = *vsp;
+    ensure_vals(vm, sp + 1u);
+    InterpVal *dst = &vm->interp->vals[sp];
+    dst->val = 0;
+    dst->gc_slot = fr->gc_top++;
+    dst->kind = NW_VAL_REF;
+    *vsp = sp + 1u;
 }
 
 static inline uint64_t pop_val(NwVM *vm, InterpFrame *fr, uint32_t *vsp, uint8_t *kind_out) {
-    if (*vsp <= fr->cur_entry_vsp) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-    InterpVal v = vm->interp->vals[--(*vsp)];
+    uint32_t sp = *vsp;
+    if (NW_UNLIKELY(sp <= fr->cur_entry_vsp)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+    sp--;
+    *vsp = sp;
+    InterpVal v = vm->interp->vals[sp];
     if (kind_out) *kind_out = v.kind;
     if (v.kind == NW_VAL_REF) {
-        uint32_t r = vm->gc_stack_base[fr->gc_base_idx + v.gc_slot];
-        vm->gc_stack_base[fr->gc_base_idx + v.gc_slot] = 0;
+        uint32_t slot = fr->gc_base_idx + v.gc_slot;
+        uint32_t r = vm->gc_stack_base[slot];
+        vm->gc_stack_base[slot] = 0;
         if (v.gc_slot + 1u == fr->gc_top) fr->gc_top--;
         return r;
     }
@@ -486,17 +557,85 @@ static inline uint64_t pop_val(NwVM *vm, InterpFrame *fr, uint32_t *vsp, uint8_t
 }
 
 static inline uint64_t pop_scalar(NwVM *vm, InterpFrame *fr, uint32_t *vsp) {
-    uint8_t k = 0;
-    uint64_t v = pop_val(vm, fr, vsp, &k);
-    if (k == NW_VAL_REF) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-    return v;
+    uint32_t sp = *vsp;
+    if (NW_UNLIKELY(sp <= fr->cur_entry_vsp)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+    sp--;
+    const InterpVal *v = &vm->interp->vals[sp];
+    if (NW_UNLIKELY(v->kind == NW_VAL_REF)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+    *vsp = sp;
+    return v->val;
 }
 
 static inline uint32_t pop_ref(NwVM *vm, InterpFrame *fr, uint32_t *vsp) {
-    uint8_t k = 0;
-    uint64_t v = pop_val(vm, fr, vsp, &k);
-    if (k != NW_VAL_REF) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-    return (uint32_t)v;
+    uint32_t sp = *vsp;
+    if (NW_UNLIKELY(sp <= fr->cur_entry_vsp)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+    sp--;
+    const InterpVal *v = &vm->interp->vals[sp];
+    if (NW_UNLIKELY(v->kind != NW_VAL_REF)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+    *vsp = sp;
+    uint32_t gslot = v->gc_slot;
+    uint32_t abs_slot = fr->gc_base_idx + gslot;
+    uint32_t r = vm->gc_stack_base[abs_slot];
+    vm->gc_stack_base[abs_slot] = 0;
+    if (gslot + 1u == fr->gc_top) fr->gc_top--;
+    return r;
+}
+
+static inline uint32_t interp_gc_alloc_fast(
+    NwVM *vm,
+    uint32_t size_bytes,
+    uint32_t type_word,
+    uint32_t len_or_aux,
+    uint32_t *gc_sp,
+    int zero_body
+) {
+    uint32_t bump = vm->gc_bump;
+    if (NW_LIKELY(vm->gc_limit >= bump && vm->gc_limit - bump >= size_bytes)) {
+        vm->gc_bump = bump + size_bytes;
+        vm->gc_total_alloc_bytes += size_bytes;
+        NwObjHeader *h = (NwObjHeader *)(vm->gc_base + bump);
+        h->type_word = type_word;
+        h->len_or_aux = len_or_aux;
+        if (zero_body && size_bytes > NW_OBJ_HDR_BYTES) {
+            memset((uint8_t *)h + NW_OBJ_HDR_BYTES, 0, size_bytes - NW_OBJ_HDR_BYTES);
+        }
+        return bump;
+    }
+    return nw_gc_alloc_slow(vm, size_bytes, type_word, len_or_aux, gc_sp);
+}
+
+static inline void interp_check_obj_type(NwVM *vm, uint32_t ref, uint32_t expected_canon_tid) {
+    if (NW_LIKELY(NW_REF_IS_HEAP(ref))) {
+        uint32_t tid = ((NwObjHeader *)(vm->gc_base + ref))->type_word & NW_TYPE_ID_MASK;
+        if (NW_LIKELY(tid == expected_canon_tid)) return;
+        if (NW_LIKELY(tid < vm->type_count && vm->types[tid].super_id == expected_canon_tid)) return;
+    }
+    nw_hlp_check_obj_type(vm, ref, expected_canon_tid);
+}
+
+static inline int interp_ref_test_fast(const NwVM *vm, uint32_t ref, int32_t target_ht, int nullable) {
+    if (ref == NW_REF_NULL) return nullable ? 1 : 0;
+    if (NW_LIKELY(target_ht >= 0 && NW_REF_IS_HEAP(ref))) {
+        uint32_t tid = ((NwObjHeader *)(vm->gc_base + ref))->type_word & NW_TYPE_ID_MASK;
+        uint32_t exp = (uint32_t)target_ht;
+        if (tid == exp) return 1;
+        if (NW_LIKELY(tid < vm->type_count)) {
+            uint32_t sup = vm->types[tid].super_id;
+            if (sup == exp) return 1;
+            if (sup == NW_SUPER_NONE) return 0;
+        }
+    }
+    return nw_ref_test_heap(vm, ref, target_ht, nullable);
+}
+
+static inline uint32_t interp_call_ref_fast(NwVM *vm, uint32_t fref, uint32_t expected_canon_tid) {
+    if (NW_LIKELY(NW_REF_IS_FUNC(fref))) {
+        uint32_t fid = NW_FUNC_ID(fref);
+        if (NW_LIKELY(fid < vm->func_count && vm->funcs[fid].type_id == expected_canon_tid)) {
+            return fid;
+        }
+    }
+    return nw_hlp_call_ref_lookup(vm, fref, expected_canon_tid);
 }
 
 static inline uint64_t pop_typed(NwVM *vm, InterpFrame *fr, uint32_t *vsp, int want_ref) {
@@ -528,9 +667,13 @@ static inline int32_t interp_heap_type(NwVM *vm, const InterpFrame *fr, int32_t 
 }
 
 static inline void reset_gc_top(NwVM *vm, InterpFrame *fr, uint32_t target_top) {
-    while (fr->gc_top > target_top) {
-        fr->gc_top--;
-        vm->gc_stack_base[fr->gc_base_idx + fr->gc_top] = 0;
+    uint32_t gt = fr->gc_top;
+    if (NW_UNLIKELY(gt > target_top)) {
+        uint32_t *base = vm->gc_stack_base + fr->gc_base_idx;
+        do {
+            base[--gt] = 0;
+        } while (gt > target_top);
+        fr->gc_top = target_top;
     }
 }
 
@@ -550,7 +693,7 @@ static inline uint32_t rotr32(uint32_t x, uint32_t k) { k &= 31u; return k ? (x 
 static inline uint64_t rotl64(uint64_t x, uint64_t k) { k &= 63u; return k ? (x << k) | (x >> (64u - k)) : x; }
 static inline uint64_t rotr64(uint64_t x, uint64_t k) { k &= 63u; return k ? (x >> k) | (x << (64u - k)) : x; }
 
-static void store_typed_field(uint8_t *ptr, uint8_t kind, uint64_t val) {
+static inline void store_typed_field(uint8_t *ptr, uint8_t kind, uint64_t val) {
     switch (kind) {
         case NW_VAL_I8:  ptr[0] = (uint8_t)val; break;
         case NW_VAL_I16: { uint16_t v = (uint16_t)val; memcpy(ptr, &v, 2); break; }
@@ -559,7 +702,7 @@ static void store_typed_field(uint8_t *ptr, uint8_t kind, uint64_t val) {
     }
 }
 
-static uint64_t load_typed_field(const uint8_t *ptr, uint8_t kind, int sx, uint8_t *rk) {
+static inline uint64_t load_typed_field(const uint8_t *ptr, uint8_t kind, int sx, uint8_t *rk) {
     switch (kind) {
         case NW_VAL_I8:  *rk = NW_VAL_I32; return sx ? (uint32_t)(int32_t)(int8_t)ptr[0] : (uint32_t)ptr[0];
         case NW_VAL_I16: {
@@ -576,6 +719,19 @@ static uint64_t load_typed_field(const uint8_t *ptr, uint8_t kind, int sx, uint8
 int nw_exec_init(NwVM *vm) {
     NwInterpState *is = (NwInterpState *)calloc(1, sizeof(NwInterpState));
     if (!is) return 0;
+    is->frames = (InterpFrame *)malloc(128u * sizeof(InterpFrame));
+    is->scalars = (uint64_t *)malloc(4096u * sizeof(uint64_t));
+    is->vals = (InterpVal *)malloc(4096u * sizeof(InterpVal));
+    is->ctrls = (InterpActiveCtrl *)malloc(512u * sizeof(InterpActiveCtrl));
+    if (!is->frames || !is->scalars || !is->vals || !is->ctrls) {
+        free(is->frames); free(is->scalars); free(is->vals); free(is->ctrls);
+        free(is);
+        return 0;
+    }
+    is->frame_cap = 128u;
+    is->scalar_cap = 4096u;
+    is->val_cap = 4096u;
+    is->ctrl_cap = 512u;
     vm->interp = is;
     return 1;
 }
@@ -642,45 +798,74 @@ static void push_frame_from_args(
     size_t ext_arg_count,
     uint8_t expects_ret
 ) {
-    const InterpFunc *fn = interp_prepare_func(vm, func_id);
+    NwInterpState *is = vm->interp;
+    const InterpFunc *fn = (NW_LIKELY(func_id < is->func_cap && is->funcs[func_id] != NULL))
+        ? is->funcs[func_id]
+        : interp_prepare_func(vm, func_id);
     ensure_frames(vm, *fsp + 1u);
     ensure_scalars(vm, *ssp + fn->n_scalar_locals);
     ensure_ctrls(vm, *csp + 1u);
 
     uint32_t gc_base_idx = caller_gc_top_abs;
-    if (ext_args != NULL || *fsp == 0) {
-        if (gc_base_idx + fn->n_ref_locals >= gc_stack_cap(vm)) nw_vm_trap(vm, NW_TRAP_STACK_OVERFLOW);
+    uint32_t *gc_stk = vm->gc_stack_base;
+    uint64_t *scalars = is->scalars;
+    if (NW_UNLIKELY(gc_base_idx + fn->n_ref_locals >= gc_stack_cap(vm))) {
+        nw_vm_trap(vm, NW_TRAP_STACK_OVERFLOW);
+    }
+    if (NW_UNLIKELY(ext_args != NULL || *fsp == 0)) {
         uint32_t si = 0, ri = 0;
         const NwCanonType *ft = &vm->types[vm->funcs[func_id].type_id];
         const uint8_t *pkinds = &vm->sig_bytes[ft->data_off];
         for (uint32_t i = 0; i < fn->n_params; i++) {
             uint64_t av = (i < ext_arg_count && ext_args) ? ext_args[i] : 0ULL;
-            if (pkinds[i] == NW_VAL_REF) vm->gc_stack_base[gc_base_idx + ri++] = (uint32_t)av;
-            else vm->interp->scalars[*ssp + si++] = av;
+            if (pkinds[i] == NW_VAL_REF) gc_stk[gc_base_idx + ri++] = (uint32_t)av;
+            else scalars[*ssp + si++] = av;
         }
-    } else {
+    } else if (fn->n_params > 0) {
         /* Arguments are on caller's operand stack */
-        InterpFrame *caller = &vm->interp->frames[*fsp - 1u];
-        if (*vsp < caller->cur_entry_vsp + fn->n_params) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-        uint32_t arg_base = *vsp - fn->n_params;
+        InterpFrame *caller = &is->frames[*fsp - 1u];
+        uint32_t n_params = fn->n_params;
+        if (NW_UNLIKELY(*vsp < caller->cur_entry_vsp + n_params)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+        uint32_t arg_base = *vsp - n_params;
         const NwCanonType *ft = &vm->types[vm->funcs[func_id].type_id];
         const uint8_t *pkinds = &vm->sig_bytes[ft->data_off];
-        if (gc_base_idx + fn->n_ref_locals >= gc_stack_cap(vm)) nw_vm_trap(vm, NW_TRAP_STACK_OVERFLOW);
+        const InterpVal *vals = is->vals;
+        uint32_t caller_gc_base = caller->gc_base_idx;
         uint32_t si = 0, ri = 0;
-        for (uint32_t i = 0; i < fn->n_params; i++) {
-            uint8_t ak = vm->interp->vals[arg_base + i].kind;
-            if ((pkinds[i] == NW_VAL_REF) != (ak == NW_VAL_REF)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-            uint64_t av = peek_val(vm, caller, arg_base + i);
-            if (pkinds[i] == NW_VAL_REF) vm->gc_stack_base[gc_base_idx + ri++] = (uint32_t)av;
-            else vm->interp->scalars[*ssp + si++] = av;
+        for (uint32_t i = 0; i < n_params; i++) {
+            const InterpVal *iv = &vals[arg_base + i];
+            uint8_t is_ref_param = (pkinds[i] == NW_VAL_REF);
+            if (NW_UNLIKELY(is_ref_param != (iv->kind == NW_VAL_REF))) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            if (is_ref_param) {
+                gc_stk[gc_base_idx + ri++] = gc_stk[caller_gc_base + iv->gc_slot];
+            } else {
+                scalars[*ssp + si++] = iv->val;
+            }
         }
-        while (*vsp > arg_base) (void)pop_val(vm, caller, vsp, NULL);
+        /* Pop args in reverse to release caller's GC temp slots cleanly */
+        uint32_t caller_gtop = caller->gc_top;
+        for (uint32_t j = *vsp; j > arg_base; ) {
+            const InterpVal *iv = &vals[--j];
+            if (iv->kind == NW_VAL_REF) {
+                uint32_t gs = iv->gc_slot;
+                gc_stk[caller_gc_base + gs] = 0;
+                if (gs + 1u == caller_gtop) caller_gtop--;
+            }
+        }
+        caller->gc_top = caller_gtop;
+        *vsp = arg_base;
     }
 
-    for (uint32_t i = fn->n_scalar_params; i < fn->n_scalar_locals; i++) vm->interp->scalars[*ssp + i] = 0;
-    for (uint32_t i = fn->n_ref_params; i < fn->n_ref_locals; i++) vm->gc_stack_base[gc_base_idx + i] = 0;
+    if (fn->n_scalar_locals > fn->n_scalar_params) {
+        memset(&scalars[*ssp + fn->n_scalar_params], 0,
+               (size_t)(fn->n_scalar_locals - fn->n_scalar_params) * sizeof(uint64_t));
+    }
+    if (fn->n_ref_locals > fn->n_ref_params) {
+        memset(&gc_stk[gc_base_idx + fn->n_ref_params], 0,
+               (size_t)(fn->n_ref_locals - fn->n_ref_params) * sizeof(uint32_t));
+    }
 
-    InterpFrame *fr = &vm->interp->frames[(*fsp)++];
+    InterpFrame *fr = &is->frames[(*fsp)++];
     fr->fn = fn;
     fr->mod = &vm->modules[fn->mod_id];
     fr->func_id = func_id;
@@ -1030,28 +1215,27 @@ static void interp_exec_numeric(NwVM *vm, InterpFrame *fr, uint32_t *vsp, uint8_
     }
 }
 
-static void interp_exec_gc(NwVM *vm, InterpFrame *fr, uint32_t *fsp, uint32_t *vsp, uint32_t *csp, uint32_t *ssp) {
+static NW_NOINLINE void interp_exec_gc_slow(NwVM *vm, InterpFrame *fr, uint32_t *fsp, uint32_t *vsp, uint32_t *csp, uint32_t *ssp, uint32_t sub) {
     const uint8_t *code = fr->fn->code;
     uint32_t end = fr->fn->code_end;
     int err = 0;
-    uint32_t sub = rd_uleb32(code, &fr->pc, end, &err);
-    if (err) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
     switch (sub) {
         case 0: case 1: {
             uint32_t ltid = rd_uleb32(code, &fr->pc, end, &err);
-            if (err) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            if (NW_UNLIKELY(err)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
             uint32_t ctid = interp_type_id(vm, fr, ltid, NW_TYPE_STRUCT);
             const NwCanonType *ct = &vm->types[ctid];
             uint32_t nf = (sub == 0) ? ct->count : 0;
-            if (*vsp < fr->cur_entry_vsp + nf) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            if (NW_UNLIKELY(*vsp < fr->cur_entry_vsp + nf)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
             uint32_t base_sp = *vsp - nf;
             const NwFieldDesc *fs = &vm->fields[ct->data_off];
             for (uint32_t i = 0; i < nf; i++) {
                 uint8_t ak = vm->interp->vals[base_sp + i].kind;
-                if ((fs[i].kind == NW_VAL_REF) != (ak == NW_VAL_REF)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+                if (NW_UNLIKELY((fs[i].kind == NW_VAL_REF) != (ak == NW_VAL_REF))) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
             }
             /* Keep field values rooted on stack during allocation! */
-            uint32_t ref = nw_gc_alloc_slow(vm, ct->size_bytes, ctid, 0, cur_gc_sp(vm, fr));
+            uint32_t sz = (ct->size_bytes + 7u) & ~7u;
+            uint32_t ref = interp_gc_alloc_fast(vm, sz, ctid, 0, cur_gc_sp(vm, fr), sub == 1);
             if (sub == 0 && nf > 0) {
                 uint8_t *obj = vm->gc_base + ref;
                 for (uint32_t i = 0; i < nf; i++) {
@@ -1065,12 +1249,12 @@ static void interp_exec_gc(NwVM *vm, InterpFrame *fr, uint32_t *fsp, uint32_t *v
         case 2: case 3: case 4: {
             uint32_t ltid = rd_uleb32(code, &fr->pc, end, &err);
             uint32_t fidx = rd_uleb32(code, &fr->pc, end, &err);
-            if (err) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            if (NW_UNLIKELY(err)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
             uint32_t ctid = interp_type_id(vm, fr, ltid, NW_TYPE_STRUCT);
             const NwCanonType *ct = &vm->types[ctid];
-            if (fidx >= ct->count) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            if (NW_UNLIKELY(fidx >= ct->count)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
             uint32_t ref = pop_ref(vm, fr, vsp);
-            nw_hlp_check_obj_type(vm, ref, ctid);
+            interp_check_obj_type(vm, ref, ctid);
             NwFieldDesc fd = vm->fields[ct->data_off + fidx];
             uint8_t rk = NW_VAL_I32;
             uint64_t v = load_typed_field(vm->gc_base + ref + fd.offset, fd.kind, sub == 3, &rk);
@@ -1081,33 +1265,51 @@ static void interp_exec_gc(NwVM *vm, InterpFrame *fr, uint32_t *fsp, uint32_t *v
         case 5: {
             uint32_t ltid = rd_uleb32(code, &fr->pc, end, &err);
             uint32_t fidx = rd_uleb32(code, &fr->pc, end, &err);
-            if (err) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            if (NW_UNLIKELY(err)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
             uint32_t ctid = interp_type_id(vm, fr, ltid, NW_TYPE_STRUCT);
             const NwCanonType *ct = &vm->types[ctid];
-            if (fidx >= ct->count) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            if (NW_UNLIKELY(fidx >= ct->count)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
             NwFieldDesc fd = vm->fields[ct->data_off + fidx];
             uint64_t val = pop_typed(vm, fr, vsp, fd.kind == NW_VAL_REF);
             uint32_t ref = pop_ref(vm, fr, vsp);
-            nw_hlp_check_obj_type(vm, ref, ctid);
+            interp_check_obj_type(vm, ref, ctid);
             store_typed_field(vm->gc_base + ref + fd.offset, fd.kind, val);
             return;
         }
         case 6: case 7: {
             uint32_t ltid = rd_uleb32(code, &fr->pc, end, &err);
-            if (err) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            if (NW_UNLIKELY(err)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
             uint32_t ctid = interp_type_id(vm, fr, ltid, NW_TYPE_ARRAY);
             const NwCanonType *ct = &vm->types[ctid];
             uint32_t len = (uint32_t)pop_scalar(vm, fr, vsp);
             if (sub == 6) {
-                if (*vsp <= fr->cur_entry_vsp) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+                if (NW_UNLIKELY(*vsp <= fr->cur_entry_vsp)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
                 uint8_t ik = vm->interp->vals[*vsp - 1u].kind;
-                if ((ct->size_bytes == NW_VAL_REF) != (ik == NW_VAL_REF)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+                if (NW_UNLIKELY((ct->size_bytes == NW_VAL_REF) != (ik == NW_VAL_REF))) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
             }
             /* init value stays rooted on stack across alloc! */
-            uint32_t ref = nw_gc_alloc_array(vm, ctid, len, cur_gc_sp(vm, fr));
+            uint64_t bytes = (uint64_t)NW_OBJ_HDR_BYTES + (uint64_t)len * ct->count;
+            uint32_t ref;
+            if (NW_LIKELY(bytes <= vm->gc_space_size - 16u)) {
+                uint32_t sz = (uint32_t)((bytes + 7ULL) & ~7ULL);
+                ref = interp_gc_alloc_fast(vm, sz, ctid, len, cur_gc_sp(vm, fr), sub == 7);
+            } else {
+                ref = nw_gc_alloc_array(vm, ctid, len, cur_gc_sp(vm, fr));
+            }
             if (sub == 6) {
                 uint64_t init = pop_typed(vm, fr, vsp, ct->size_bytes == NW_VAL_REF);
-                nw_hlp_array_fill(vm, ref, 0, init, len, ctid);
+                if (len > 0) {
+                    if (init == 0) {
+                        memset(vm->gc_base + ref + NW_OBJ_HDR_BYTES, 0, (size_t)len * ct->count);
+                    } else {
+                        uint8_t *p = vm->gc_base + ref + NW_OBJ_HDR_BYTES;
+                        uint8_t ek = (uint8_t)ct->size_bytes;
+                        uint32_t esz = ct->count;
+                        for (uint32_t i = 0; i < len; i++) {
+                            store_typed_field(p + (size_t)i * esz, ek, init);
+                        }
+                    }
+                }
             }
             push_ref(vm, fr, vsp, ref);
             return;
@@ -1115,16 +1317,17 @@ static void interp_exec_gc(NwVM *vm, InterpFrame *fr, uint32_t *fsp, uint32_t *v
         case 8: {
             uint32_t ltid = rd_uleb32(code, &fr->pc, end, &err);
             uint32_t alen = rd_uleb32(code, &fr->pc, end, &err);
-            if (err || alen > 4096u) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            if (NW_UNLIKELY(err || alen > 4096u)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
             uint32_t ctid = interp_type_id(vm, fr, ltid, NW_TYPE_ARRAY);
             const NwCanonType *ct = &vm->types[ctid];
-            if (*vsp < fr->cur_entry_vsp + alen) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            if (NW_UNLIKELY(*vsp < fr->cur_entry_vsp + alen)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
             uint32_t base_sp = *vsp - alen;
             for (uint32_t i = 0; i < alen; i++) {
                 uint8_t ek = vm->interp->vals[base_sp + i].kind;
-                if ((ct->size_bytes == NW_VAL_REF) != (ek == NW_VAL_REF)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+                if (NW_UNLIKELY((ct->size_bytes == NW_VAL_REF) != (ek == NW_VAL_REF))) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
             }
-            uint32_t ref = nw_gc_alloc_array(vm, ctid, alen, cur_gc_sp(vm, fr));
+            uint32_t sz = (uint32_t)(((uint64_t)NW_OBJ_HDR_BYTES + (uint64_t)alen * ct->count + 7ULL) & ~7ULL);
+            uint32_t ref = interp_gc_alloc_fast(vm, sz, ctid, alen, cur_gc_sp(vm, fr), 0);
             uint8_t *p = vm->gc_base + ref + NW_OBJ_HDR_BYTES;
             for (uint32_t i = 0; i < alen; i++) {
                 store_typed_field(p + (size_t)i * ct->count, (uint8_t)ct->size_bytes, peek_val(vm, fr, base_sp + i));
@@ -1136,9 +1339,9 @@ static void interp_exec_gc(NwVM *vm, InterpFrame *fr, uint32_t *fsp, uint32_t *v
         case 9: {
             uint32_t ltid = rd_uleb32(code, &fr->pc, end, &err);
             uint32_t didx = rd_uleb32(code, &fr->pc, end, &err);
-            if (err) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            if (NW_UNLIKELY(err)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
             uint32_t ctid = interp_type_id(vm, fr, ltid, NW_TYPE_ARRAY);
-            if (vm->types[ctid].size_bytes == NW_VAL_REF) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            if (NW_UNLIKELY(vm->types[ctid].size_bytes == NW_VAL_REF)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
             uint32_t len = (uint32_t)pop_scalar(vm, fr, vsp);
             uint32_t off = (uint32_t)pop_scalar(vm, fr, vsp);
             uint32_t ref = nw_gc_alloc_array_data(vm, fr->fn->mod_id, ctid, didx, off, len, cur_gc_sp(vm, fr));
@@ -1147,14 +1350,14 @@ static void interp_exec_gc(NwVM *vm, InterpFrame *fr, uint32_t *fsp, uint32_t *v
         }
         case 11: case 12: case 13: {
             uint32_t ltid = rd_uleb32(code, &fr->pc, end, &err);
-            if (err) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            if (NW_UNLIKELY(err)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
             uint32_t ctid = interp_type_id(vm, fr, ltid, NW_TYPE_ARRAY);
             const NwCanonType *ct = &vm->types[ctid];
             uint32_t idx = (uint32_t)pop_scalar(vm, fr, vsp);
             uint32_t ref = pop_ref(vm, fr, vsp);
-            nw_hlp_check_obj_type(vm, ref, ctid);
+            interp_check_obj_type(vm, ref, ctid);
             NwObjHeader *h = (NwObjHeader *)(vm->gc_base + ref);
-            if (idx >= h->len_or_aux) nw_vm_trap(vm, NW_TRAP_OOB_ARRAY);
+            if (NW_UNLIKELY(idx >= h->len_or_aux)) nw_vm_trap(vm, NW_TRAP_OOB_ARRAY);
             uint8_t rk = NW_VAL_I32;
             uint64_t v = load_typed_field(vm->gc_base + ref + NW_OBJ_HDR_BYTES + (size_t)idx * ct->count,
                                           (uint8_t)ct->size_bytes, sub == 12, &rk);
@@ -1164,21 +1367,29 @@ static void interp_exec_gc(NwVM *vm, InterpFrame *fr, uint32_t *fsp, uint32_t *v
         }
         case 14: {
             uint32_t ltid = rd_uleb32(code, &fr->pc, end, &err);
-            if (err) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            if (NW_UNLIKELY(err)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
             uint32_t ctid = interp_type_id(vm, fr, ltid, NW_TYPE_ARRAY);
             const NwCanonType *ct = &vm->types[ctid];
             uint64_t val = pop_typed(vm, fr, vsp, ct->size_bytes == NW_VAL_REF);
             uint32_t idx = (uint32_t)pop_scalar(vm, fr, vsp);
             uint32_t ref = pop_ref(vm, fr, vsp);
-            nw_hlp_check_obj_type(vm, ref, ctid);
+            interp_check_obj_type(vm, ref, ctid);
             NwObjHeader *h = (NwObjHeader *)(vm->gc_base + ref);
-            if (idx >= h->len_or_aux) nw_vm_trap(vm, NW_TRAP_OOB_ARRAY);
+            if (NW_UNLIKELY(idx >= h->len_or_aux)) nw_vm_trap(vm, NW_TRAP_OOB_ARRAY);
             store_typed_field(vm->gc_base + ref + NW_OBJ_HDR_BYTES + (size_t)idx * ct->count,
                               (uint8_t)ct->size_bytes, val);
             return;
         }
         case 15: {
             uint32_t ref = pop_ref(vm, fr, vsp);
+            if (NW_LIKELY(NW_REF_IS_HEAP(ref))) {
+                NwObjHeader *h = (NwObjHeader *)(vm->gc_base + ref);
+                uint32_t tid = h->type_word & NW_TYPE_ID_MASK;
+                if (NW_LIKELY(tid < vm->type_count && nw_ct_kind(&vm->types[tid]) == NW_TYPE_ARRAY)) {
+                    push_scalar(vm, vsp, NW_VAL_I32, h->len_or_aux);
+                    return;
+                }
+            }
             push_scalar(vm, vsp, NW_VAL_I32, nw_hlp_array_len(vm, ref));
             return;
         }
@@ -1217,7 +1428,7 @@ static void interp_exec_gc(NwVM *vm, InterpFrame *fr, uint32_t *fsp, uint32_t *v
             if (err) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
             int32_t target_ht = interp_heap_type(vm, fr, ht);
             uint32_t ref = pop_ref(vm, fr, vsp);
-            push_scalar(vm, vsp, NW_VAL_I32, (uint32_t)nw_ref_test_heap(vm, ref, target_ht, sub == 21));
+            push_scalar(vm, vsp, NW_VAL_I32, (uint32_t)interp_ref_test_fast(vm, ref, target_ht, sub == 21));
             return;
         }
         case 22: case 23: {
@@ -1225,7 +1436,7 @@ static void interp_exec_gc(NwVM *vm, InterpFrame *fr, uint32_t *fsp, uint32_t *v
             if (err) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
             int32_t target_ht = interp_heap_type(vm, fr, ht);
             uint32_t ref = pop_ref(vm, fr, vsp);
-            if (!nw_ref_test_heap(vm, ref, target_ht, sub == 23)) nw_vm_trap(vm, NW_TRAP_BAD_CAST);
+            if (!interp_ref_test_fast(vm, ref, target_ht, sub == 23)) nw_vm_trap(vm, NW_TRAP_BAD_CAST);
             push_ref(vm, fr, vsp, ref);
             return;
         }
@@ -1241,7 +1452,7 @@ static void interp_exec_gc(NwVM *vm, InterpFrame *fr, uint32_t *fsp, uint32_t *v
                 nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
             }
             uint32_t ref = (uint32_t)peek_val(vm, fr, *vsp - 1u);
-            int ok = nw_ref_test_heap(vm, ref, target_ht, (flags & 2u) != 0);
+            int ok = interp_ref_test_fast(vm, ref, target_ht, (flags & 2u) != 0);
             if ((sub == 24 && ok) || (sub == 25 && !ok)) {
                 interp_branch(vm, fr, fsp, vsp, csp, ssp, label);
             }
@@ -1316,12 +1527,6 @@ static void interp_exec_misc(NwVM *vm, InterpFrame *fr, uint32_t *vsp) {
         default: nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
     }
 }
-
-#if defined(__GNUC__) || defined(__clang__)
-#define NW_NOINLINE __attribute__((noinline))
-#else
-#define NW_NOINLINE
-#endif
 
 static NW_NOINLINE void interp_handle_exn(
     NwVM *vm,
@@ -1404,59 +1609,218 @@ static NW_NOINLINE void interp_run_loop(
 ) {
     NwInterpState *is = vm->interp;
     uint32_t lf = *fsp_p, lv = *vsp_p, lc = *csp_p, ls = *ssp_p;
-    while (lf > 0) {
-        *fsp_p = lf; *vsp_p = lv; *csp_p = lc; *ssp_p = ls;
-        InterpFrame *fr = &is->frames[lf - 1u];
-        const InterpFunc *fn = fr->fn;
-        const uint8_t *code = fn->code;
-        uint32_t end = fn->code_end;
-        uint32_t op_pc = fr->pc;
-        if (op_pc >= end) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-        uint8_t op = code[fr->pc++];
-        int err = 0;
+    if (NW_UNLIKELY(lf == 0)) return;
+    InterpFrame *fr = &is->frames[lf - 1u];
+    const InterpFunc *fn = fr->fn;
+    const uint8_t *code = fn->code;
+    uint32_t end = fn->code_end;
+    uint32_t pc = fr->pc;
+    uint32_t op_pc = pc;
+    uint8_t op = 0;
 
+#define INTERP_RELOAD_FRAME() do { \
+    *fsp_p = lf; \
+    if (NW_UNLIKELY(lf == 0)) goto interp_done; \
+    fr = &is->frames[lf - 1u]; \
+    fn = fr->fn; \
+    code = fn->code; \
+    end = fn->code_end; \
+    pc = fr->pc; \
+} while (0)
+
+#define INTERP_BINOP_I32(EXPR) do { \
+    if (NW_UNLIKELY(lv < fr->cur_entry_vsp + 2u)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR); \
+    InterpVal *va = &is->vals[lv - 2u]; \
+    InterpVal *vb = &is->vals[lv - 1u]; \
+    if (NW_UNLIKELY(va->kind == NW_VAL_REF || vb->kind == NW_VAL_REF)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR); \
+    uint32_t a = (uint32_t)va->val; \
+    uint32_t b = (uint32_t)vb->val; \
+    va->val = (uint32_t)(EXPR); \
+    va->kind = NW_VAL_I32; \
+    lv--; \
+} while (0)
+
+#define INTERP_BINOP_I64(EXPR, RESK) do { \
+    if (NW_UNLIKELY(lv < fr->cur_entry_vsp + 2u)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR); \
+    InterpVal *va = &is->vals[lv - 2u]; \
+    InterpVal *vb = &is->vals[lv - 1u]; \
+    if (NW_UNLIKELY(va->kind == NW_VAL_REF || vb->kind == NW_VAL_REF)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR); \
+    uint64_t a = va->val; \
+    uint64_t b = vb->val; \
+    va->val = (uint64_t)(EXPR); \
+    va->kind = (RESK); \
+    lv--; \
+} while (0)
+
+#define INTERP_DO_BRANCH(LBL) do { \
+    uint32_t c_depth_ = lc - fr->ctrl_base; \
+    if (NW_UNLIKELY((LBL) >= c_depth_)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR); \
+    uint32_t tgt_abs_ = lc - 1u - (LBL); \
+    InterpActiveCtrl tgt_ = is->ctrls[tgt_abs_]; \
+    if (NW_LIKELY(tgt_.kind != CTRL_FUNC && fr->exn_depth == tgt_.entry_exn_depth && \
+                  (tgt_.kind == CTRL_LOOP || tgt_.res_kind == NW_VAL_VOID))) { \
+        lv = tgt_.entry_vsp; \
+        reset_gc_top(vm, fr, tgt_.entry_gtop); \
+        if (tgt_.kind == CTRL_LOOP) { \
+            lc = tgt_abs_ + 1u; \
+            fr->cur_entry_vsp = tgt_.entry_vsp; \
+            pc = tgt_.loop_pc; \
+            if (NW_UNLIKELY(--vm->interrupt_ctr <= 0)) nw_vm_check_interrupt(vm); \
+        } else { \
+            lc = tgt_abs_; \
+            fr->cur_entry_vsp = (lc > fr->ctrl_base) ? is->ctrls[lc - 1u].entry_vsp : fr->vsp_base; \
+            pc = tgt_.end_pc; \
+        } \
+    } else { \
+        uint32_t prev_lf_ = lf; \
+        fr->pc = pc; \
+        interp_branch(vm, fr, &lf, &lv, &lc, &ls, (LBL)); \
+        if (lf != prev_lf_) { INTERP_RELOAD_FRAME(); } else { pc = fr->pc; } \
+    } \
+} while (0)
+
+#if defined(__GNUC__) || defined(__clang__)
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wgnu-label-as-value"
+#endif
+    static const void * const dispatch[256] = {
+        /* 0x00 */ &&L_00, &&L_01, &&L_02, &&L_02, &&L_04, &&L_05, &&L_BAD, &&L_BAD,
+        /* 0x08 */ &&L_08, &&L_BAD, &&L_0A, &&L_0B, &&L_0C, &&L_0D, &&L_0E, &&L_0F,
+        /* 0x10 */ &&L_10, &&L_11, &&L_10, &&L_11, &&L_14, &&L_14, &&L_BAD, &&L_BAD,
+        /* 0x18 */ &&L_BAD, &&L_BAD, &&L_1A, &&L_1B, &&L_1B, &&L_BAD, &&L_BAD, &&L_1F,
+        /* 0x20 */ &&L_20, &&L_21, &&L_22, &&L_23, &&L_24, &&L_25, &&L_26, &&L_BAD,
+        /* 0x28 */ &&L_MEM, &&L_MEM, &&L_MEM, &&L_MEM, &&L_MEM, &&L_MEM, &&L_MEM, &&L_MEM,
+        /* 0x30 */ &&L_MEM, &&L_MEM, &&L_MEM, &&L_MEM, &&L_MEM, &&L_MEM, &&L_MEM, &&L_MEM,
+        /* 0x38 */ &&L_MEM, &&L_MEM, &&L_MEM, &&L_MEM, &&L_MEM, &&L_MEM, &&L_MEM, &&L_3F,
+        /* 0x40 */ &&L_40, &&L_41, &&L_42, &&L_43, &&L_44, &&L_45, &&L_46, &&L_47,
+        /* 0x48 */ &&L_48, &&L_49, &&L_4A, &&L_4B, &&L_4C, &&L_4D, &&L_4E, &&L_4F,
+        /* 0x50 */ &&L_50, &&L_51, &&L_52, &&L_53, &&L_54, &&L_55, &&L_56, &&L_57,
+        /* 0x58 */ &&L_58, &&L_59, &&L_5A, &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM,
+        /* 0x60 */ &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM,
+        /* 0x68 */ &&L_NUM, &&L_NUM, &&L_6A, &&L_6B, &&L_6C, &&L_NUM, &&L_NUM, &&L_NUM,
+        /* 0x70 */ &&L_NUM, &&L_71, &&L_72, &&L_73, &&L_74, &&L_75, &&L_76, &&L_NUM,
+        /* 0x78 */ &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM, &&L_7C, &&L_7D, &&L_7E, &&L_NUM,
+        /* 0x80 */ &&L_NUM, &&L_NUM, &&L_NUM, &&L_83, &&L_84, &&L_85, &&L_86, &&L_87,
+        /* 0x88 */ &&L_88, &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM,
+        /* 0x90 */ &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM,
+        /* 0x98 */ &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM,
+        /* 0xA0 */ &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM, &&L_A7,
+        /* 0xA8 */ &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM, &&L_AC, &&L_AD, &&L_NUM, &&L_NUM,
+        /* 0xB0 */ &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM,
+        /* 0xB8 */ &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM,
+        /* 0xC0 */ &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM, &&L_NUM, &&L_BAD, &&L_BAD, &&L_BAD,
+        /* 0xC8 */ &&L_BAD, &&L_BAD, &&L_BAD, &&L_BAD, &&L_BAD, &&L_BAD, &&L_BAD, &&L_BAD,
+        /* 0xD0 */ &&L_D0, &&L_D1, &&L_D2, &&L_D3, &&L_D4, &&L_D5, &&L_D6, &&L_BAD,
+        /* 0xD8 */ &&L_BAD, &&L_BAD, &&L_BAD, &&L_BAD, &&L_BAD, &&L_BAD, &&L_BAD, &&L_BAD,
+        /* 0xE0 */ &&L_BAD, &&L_BAD, &&L_BAD, &&L_BAD, &&L_BAD, &&L_BAD, &&L_BAD, &&L_BAD,
+        /* 0xE8 */ &&L_BAD, &&L_BAD, &&L_BAD, &&L_BAD, &&L_BAD, &&L_BAD, &&L_BAD, &&L_BAD,
+        /* 0xF0 */ &&L_BAD, &&L_BAD, &&L_BAD, &&L_BAD, &&L_BAD, &&L_BAD, &&L_BAD, &&L_BAD,
+        /* 0xF8 */ &&L_BAD, &&L_BAD, &&L_BAD, &&L_FB, &&L_FC, &&L_BAD, &&L_BAD, &&L_BAD
+    };
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+#define OP_NEXT() do { \
+    if (NW_UNLIKELY(pc >= end)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR); \
+    op_pc = pc; \
+    op = code[pc++]; \
+    goto *dispatch[op]; \
+} while (0)
+#define OP_CASE(LBL, ...) LBL:
+    OP_NEXT();
+#else
+#define OP_NEXT() continue
+#define OP_CASE(LBL, ...) __VA_ARGS__
+    for (;;) {
+        if (NW_UNLIKELY(pc >= end)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+        op_pc = pc;
+        op = code[pc++];
         switch (op) {
-            case 0x00: nw_vm_trap(vm, NW_TRAP_UNREACHABLE);
-            case 0x01: break;
-            case 0x02: case 0x03: {
-                const InterpCtrlEntry *ce = find_ctrl_entry(fn, op_pc);
-                if (!ce) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-                (void)rd_blocktype(vm, fr->mod, code, &fr->pc, end, &err);
+#endif
+        OP_CASE(L_00, case 0x00:)
+            nw_vm_trap(vm, NW_TRAP_UNREACHABLE);
+
+        OP_CASE(L_01, case 0x01:)
+            OP_NEXT();
+
+        OP_CASE(L_02, case 0x02: case 0x03:) {
+            const InterpCtrlEntry *ce = find_ctrl_entry(fn, op_pc);
+            if (NW_UNLIKELY(!ce)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            pc = ce->body_pc;
+            ensure_ctrls(vm, lc + 1u);
+            is->ctrls[lc++] = (InterpActiveCtrl){
+                pc, ce->end_pc, lv, fr->gc_top, fr->exn_depth, ce->kind, ce->res_kind
+            };
+            fr->cur_entry_vsp = lv;
+            OP_NEXT();
+        }
+
+        OP_CASE(L_04, case 0x04:) {
+            const InterpCtrlEntry *ce = find_ctrl_entry(fn, op_pc);
+            if (NW_UNLIKELY(!ce)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            pc = ce->body_pc;
+            uint32_t cond = (uint32_t)pop_scalar(vm, fr, &lv);
+            if (cond != 0) {
                 ensure_ctrls(vm, lc + 1u);
                 is->ctrls[lc++] = (InterpActiveCtrl){
-                    fr->pc, ce->end_pc, lv, fr->gc_top, fr->exn_depth, ce->kind, ce->res_kind
+                    pc, ce->end_pc, lv, fr->gc_top, fr->exn_depth, CTRL_IF, ce->res_kind
                 };
                 fr->cur_entry_vsp = lv;
-                break;
+            } else if (ce->else_pc != 0) {
+                ensure_ctrls(vm, lc + 1u);
+                is->ctrls[lc++] = (InterpActiveCtrl){
+                    ce->else_pc, ce->end_pc, lv, fr->gc_top, fr->exn_depth, CTRL_IF, ce->res_kind
+                };
+                fr->cur_entry_vsp = lv;
+                pc = ce->else_pc;
+            } else {
+                pc = ce->end_pc;
             }
-            case 0x04: {
-                const InterpCtrlEntry *ce = find_ctrl_entry(fn, op_pc);
-                if (!ce) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-                (void)rd_blocktype(vm, fr->mod, code, &fr->pc, end, &err);
-                uint32_t cond = (uint32_t)pop_scalar(vm, fr, &lv);
-                if (cond != 0) {
-                    ensure_ctrls(vm, lc + 1u);
-                    is->ctrls[lc++] = (InterpActiveCtrl){
-                        fr->pc, ce->end_pc, lv, fr->gc_top, fr->exn_depth, CTRL_IF, ce->res_kind
-                    };
-                    fr->cur_entry_vsp = lv;
-                } else if (ce->else_pc != 0) {
-                    ensure_ctrls(vm, lc + 1u);
-                    is->ctrls[lc++] = (InterpActiveCtrl){
-                        ce->else_pc, ce->end_pc, lv, fr->gc_top, fr->exn_depth, CTRL_IF, ce->res_kind
-                    };
-                    fr->cur_entry_vsp = lv;
-                    fr->pc = ce->else_pc;
-                } else {
-                    fr->pc = ce->end_pc;
+            OP_NEXT();
+        }
+
+        OP_CASE(L_05, case 0x05:) {
+            if (NW_UNLIKELY(lc <= fr->ctrl_base)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            InterpActiveCtrl b = is->ctrls[--lc];
+            uint64_t r = 0; uint8_t has_r = (b.res_kind != NW_VAL_VOID);
+            if (has_r) r = pop_typed(vm, fr, &lv, b.res_kind == NW_VAL_REF);
+            lv = b.entry_vsp;
+            fr->cur_entry_vsp = (lc > fr->ctrl_base) ? is->ctrls[lc - 1u].entry_vsp : fr->vsp_base;
+            reset_gc_top(vm, fr, b.entry_gtop);
+            if (has_r) {
+                if (b.res_kind == NW_VAL_REF) push_ref(vm, fr, &lv, (uint32_t)r);
+                else push_scalar(vm, &lv, b.res_kind, r);
+            }
+            pc = b.end_pc;
+            OP_NEXT();
+        }
+
+        OP_CASE(L_0B, case 0x0B:) {
+            if (NW_UNLIKELY(lc <= fr->ctrl_base)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            InterpActiveCtrl b = is->ctrls[--lc];
+            if (NW_UNLIKELY(b.kind == CTRL_TRY) && fr->exn_depth > 0) {
+                fr->exn_depth--;
+                if (vm->exn_sp > 0) vm->exn_sp--;
+            }
+            uint64_t r = 0; uint8_t has_r = (b.res_kind != NW_VAL_VOID);
+            if (has_r) r = pop_typed(vm, fr, &lv, b.res_kind == NW_VAL_REF);
+            if (b.kind == CTRL_FUNC) {
+                lv = fr->vsp_base; lc = fr->ctrl_base; ls = fr->scalar_base;
+                reset_gc_top(vm, fr, 0);
+                uint8_t rk = fn->ret_kind, exp = fr->caller_expects_ret;
+                lf--;
+                if (NW_LIKELY(lf > 0)) {
+                    if (exp && rk != NW_VAL_VOID) {
+                        InterpFrame *caller = &is->frames[lf - 1u];
+                        if (rk == NW_VAL_REF) push_ref(vm, caller, &lv, (uint32_t)r);
+                        else push_scalar(vm, &lv, rk, r);
+                    }
+                } else if (rk != NW_VAL_VOID) {
+                    push_scalar(vm, &lv, rk, r);
                 }
-                break;
-            }
-            case 0x05: {
-                if (lc <= fr->ctrl_base) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-                InterpActiveCtrl b = is->ctrls[--lc];
-                uint64_t r = 0; uint8_t has_r = (b.res_kind != NW_VAL_VOID);
-                if (has_r) r = pop_typed(vm, fr, &lv, b.res_kind == NW_VAL_REF);
+                INTERP_RELOAD_FRAME();
+            } else {
                 lv = b.entry_vsp;
                 fr->cur_entry_vsp = (lc > fr->ctrl_base) ? is->ctrls[lc - 1u].entry_vsp : fr->vsp_base;
                 reset_gc_top(vm, fr, b.entry_gtop);
@@ -1464,292 +1828,642 @@ static NW_NOINLINE void interp_run_loop(
                     if (b.res_kind == NW_VAL_REF) push_ref(vm, fr, &lv, (uint32_t)r);
                     else push_scalar(vm, &lv, b.res_kind, r);
                 }
-                fr->pc = b.end_pc;
-                break;
             }
-            case 0x0B: {
-                if (lc <= fr->ctrl_base) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-                InterpActiveCtrl b = is->ctrls[--lc];
-                if (b.kind == CTRL_TRY && fr->exn_depth > 0) {
-                    fr->exn_depth--;
-                    if (vm->exn_sp > 0) vm->exn_sp--;
-                }
-                uint64_t r = 0; uint8_t has_r = (b.res_kind != NW_VAL_VOID);
-                if (has_r) r = pop_typed(vm, fr, &lv, b.res_kind == NW_VAL_REF);
-                if (b.kind == CTRL_FUNC) {
-                    lv = fr->vsp_base; lc = fr->ctrl_base; ls = fr->scalar_base;
-                    reset_gc_top(vm, fr, 0);
-                    uint8_t rk = fn->ret_kind, exp = fr->caller_expects_ret;
-                    lf--;
-                    if (lf > 0 && exp && rk != NW_VAL_VOID) {
-                        InterpFrame *caller = &is->frames[lf - 1u];
-                        if (rk == NW_VAL_REF) push_ref(vm, caller, &lv, (uint32_t)r);
-                        else push_scalar(vm, &lv, rk, r);
-                    } else if (lf == 0 && rk != NW_VAL_VOID) {
-                        push_scalar(vm, &lv, rk, r);
-                    }
-                } else {
-                    lv = b.entry_vsp;
-                    fr->cur_entry_vsp = (lc > fr->ctrl_base) ? is->ctrls[lc - 1u].entry_vsp : fr->vsp_base;
-                    reset_gc_top(vm, fr, b.entry_gtop);
-                    if (has_r) {
-                        if (b.res_kind == NW_VAL_REF) push_ref(vm, fr, &lv, (uint32_t)r);
-                        else push_scalar(vm, &lv, b.res_kind, r);
-                    }
-                }
-                break;
+            OP_NEXT();
+        }
+
+        OP_CASE(L_1F, case 0x1F:) {
+            const InterpCtrlEntry *ce = find_ctrl_entry(fn, op_pc);
+            if (NW_UNLIKELY(!ce)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            pc = ce->body_pc;
+            uint64_t cnt_base = ((uint64_t)ce->clause_cnt << 32) | (uint64_t)fr->fn_exn_base;
+            nw_hlp_push_exn_frame(vm, (uint64_t)(lf - 1u), (uint64_t)(lc - fr->ctrl_base),
+                                  vm->gc_stack_base + fr->gc_base_idx,
+                                  ce->clause_cnt ? &fn->clauses[ce->clause_off] : NULL, cnt_base);
+            ensure_ctrls(vm, lc + 1u);
+            is->ctrls[lc++] = (InterpActiveCtrl){
+                pc, ce->end_pc, lv, fr->gc_top, fr->exn_depth, CTRL_TRY, ce->res_kind
+            };
+            fr->cur_entry_vsp = lv;
+            fr->exn_depth++;
+            OP_NEXT();
+        }
+
+        OP_CASE(L_08, case 0x08:) {
+            int err = 0;
+            uint32_t lt = rd_uleb32(code, &pc, end, &err);
+            if (NW_UNLIKELY(err || lt >= fr->mod->tag_count)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            uint32_t gtid = fr->mod->tag_map[lt];
+            if (NW_UNLIKELY(gtid >= vm->tag_count)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            const NwCanonType *tt = &vm->types[vm->tag_types[gtid]];
+            uint32_t pl = (tt->count > 0) ? pop_ref(vm, fr, &lv) : NW_REF_NULL;
+            fr->pc = pc;
+            *fsp_p = lf; *vsp_p = lv; *csp_p = lc; *ssp_p = ls;
+            nw_vm_throw(vm, gtid, pl, cur_gc_sp(vm, fr));
+        }
+
+        OP_CASE(L_0A, case 0x0A:) {
+            uint32_t exn = pop_ref(vm, fr, &lv);
+            fr->pc = pc;
+            *fsp_p = lf; *vsp_p = lv; *csp_p = lc; *ssp_p = ls;
+            nw_vm_throw_ref(vm, exn);
+        }
+
+        OP_CASE(L_0C, case 0x0C:) {
+            int err = 0;
+            uint32_t lbl = rd_uleb32(code, &pc, end, &err);
+            if (NW_UNLIKELY(err)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            INTERP_DO_BRANCH(lbl);
+            OP_NEXT();
+        }
+
+        OP_CASE(L_0D, case 0x0D:) {
+            int err = 0;
+            uint32_t lbl = rd_uleb32(code, &pc, end, &err);
+            if (NW_UNLIKELY(err)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            if ((uint32_t)pop_scalar(vm, fr, &lv) != 0) {
+                INTERP_DO_BRANCH(lbl);
             }
-            case 0x1F: {
-                const InterpCtrlEntry *ce = find_ctrl_entry(fn, op_pc);
-                if (!ce) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-                (void)rd_blocktype(vm, fr->mod, code, &fr->pc, end, &err);
-                uint32_t nc = rd_uleb32(code, &fr->pc, end, &err);
-                for (uint32_t i = 0; i < nc && !err; i++) {
-                    if (fr->pc >= end) { err = 1; break; }
-                    uint8_t ck = code[fr->pc++];
-                    if (ck <= 1) (void)rd_uleb32(code, &fr->pc, end, &err);
-                    (void)rd_uleb32(code, &fr->pc, end, &err);
-                }
-                if (err) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-                uint64_t cnt_base = ((uint64_t)ce->clause_cnt << 32) | (uint64_t)fr->fn_exn_base;
-                nw_hlp_push_exn_frame(vm, (uint64_t)(lf - 1u), (uint64_t)(lc - fr->ctrl_base),
-                                      vm->gc_stack_base + fr->gc_base_idx,
-                                      ce->clause_cnt ? &fn->clauses[ce->clause_off] : NULL, cnt_base);
-                ensure_ctrls(vm, lc + 1u);
-                is->ctrls[lc++] = (InterpActiveCtrl){
-                    fr->pc, ce->end_pc, lv, fr->gc_top, fr->exn_depth, CTRL_TRY, ce->res_kind
-                };
-                fr->cur_entry_vsp = lv;
-                fr->exn_depth++;
-                break;
+            OP_NEXT();
+        }
+
+        OP_CASE(L_0E, case 0x0E:) {
+            int err = 0;
+            uint32_t n = rd_uleb32(code, &pc, end, &err);
+            if (NW_UNLIKELY(err || n > end - pc || n > 65536u)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            uint32_t idx = (uint32_t)pop_scalar(vm, fr, &lv);
+            uint32_t chosen = 0;
+            uint32_t target_i = idx < n ? idx : n;
+            for (uint32_t i = 0; i <= n && !err; i++) {
+                uint32_t l = rd_uleb32(code, &pc, end, &err);
+                if (i == target_i) chosen = l;
             }
-            case 0x08: {
-                uint32_t lt = rd_uleb32(code, &fr->pc, end, &err);
-                if (err || lt >= fr->mod->tag_count) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-                uint32_t gtid = fr->mod->tag_map[lt];
-                if (gtid >= vm->tag_count) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-                const NwCanonType *tt = &vm->types[vm->tag_types[gtid]];
-                uint32_t pl = (tt->count > 0) ? pop_ref(vm, fr, &lv) : NW_REF_NULL;
-                *fsp_p = lf; *vsp_p = lv; *csp_p = lc; *ssp_p = ls;
-                nw_vm_throw(vm, gtid, pl, cur_gc_sp(vm, fr));
+            if (NW_UNLIKELY(err)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            INTERP_DO_BRANCH(chosen);
+            OP_NEXT();
+        }
+
+        OP_CASE(L_0F, case 0x0F:) {
+            uint32_t lbl = (lc - fr->ctrl_base) - 1u;
+            fr->pc = pc;
+            interp_branch(vm, fr, &lf, &lv, &lc, &ls, lbl);
+            INTERP_RELOAD_FRAME();
+            OP_NEXT();
+        }
+
+        OP_CASE(L_10, case 0x10: case 0x12:) {
+            int err = 0;
+            uint32_t lfi = rd_uleb32(code, &pc, end, &err);
+            if (NW_UNLIKELY(err || lfi >= fr->mod->func_count)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            fr->pc = pc;
+            interp_call_func(vm, fr->mod->func_map[lfi], &lf, &lv, &lc, &ls, op == 0x12);
+            INTERP_RELOAD_FRAME();
+            OP_NEXT();
+        }
+
+        OP_CASE(L_11, case 0x11: case 0x13:) {
+            int err = 0;
+            uint32_t lti = rd_uleb32(code, &pc, end, &err);
+            uint32_t tab = rd_uleb32(code, &pc, end, &err);
+            if (NW_UNLIKELY(err || tab != 0)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            uint32_t ctid = interp_type_id(vm, fr, lti, NW_TYPE_FUNC);
+            uint32_t tidx = (uint32_t)pop_scalar(vm, fr, &lv);
+            uint32_t fid = nw_hlp_table_lookup(vm, tidx, ctid);
+            fr->pc = pc;
+            interp_call_func(vm, fid, &lf, &lv, &lc, &ls, op == 0x13);
+            INTERP_RELOAD_FRAME();
+            OP_NEXT();
+        }
+
+        OP_CASE(L_14, case 0x14: case 0x15:) {
+            int err = 0;
+            uint32_t lti = rd_uleb32(code, &pc, end, &err);
+            if (NW_UNLIKELY(err)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            uint32_t ctid = interp_type_id(vm, fr, lti, NW_TYPE_FUNC);
+            uint32_t fref = pop_ref(vm, fr, &lv);
+            uint32_t fid = interp_call_ref_fast(vm, fref, ctid);
+            fr->pc = pc;
+            interp_call_func(vm, fid, &lf, &lv, &lc, &ls, op == 0x15);
+            INTERP_RELOAD_FRAME();
+            OP_NEXT();
+        }
+
+        OP_CASE(L_1A, case 0x1A:)
+            (void)pop_val(vm, fr, &lv, NULL);
+            OP_NEXT();
+
+        OP_CASE(L_1B, case 0x1B: case 0x1C:) {
+            if (op == 0x1C) {
+                int err = 0;
+                uint32_t n = rd_uleb32(code, &pc, end, &err);
+                if (NW_UNLIKELY(err || n > end - pc || n > 64u)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+                for (uint32_t i = 0; i < n && !err; i++) (void)rd_valtype(code, &pc, end, &err);
+                if (NW_UNLIKELY(err)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
             }
-            case 0x0A: {
-                uint32_t exn = pop_ref(vm, fr, &lv);
-                *fsp_p = lf; *vsp_p = lv; *csp_p = lc; *ssp_p = ls;
-                nw_vm_throw_ref(vm, exn);
+            uint32_t c = (uint32_t)pop_scalar(vm, fr, &lv);
+            uint8_t k2 = 0, k1 = 0;
+            uint64_t v2 = pop_val(vm, fr, &lv, &k2);
+            uint64_t v1 = pop_val(vm, fr, &lv, &k1);
+            if (NW_UNLIKELY((k1 == NW_VAL_REF) != (k2 == NW_VAL_REF))) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            uint64_t chosen = c ? v1 : v2;
+            if (k1 == NW_VAL_REF) push_ref(vm, fr, &lv, (uint32_t)chosen);
+            else push_scalar(vm, &lv, k1, chosen);
+            OP_NEXT();
+        }
+
+        OP_CASE(L_20, case 0x20:) {
+            int err = 0;
+            uint32_t li = rd_uleb32(code, &pc, end, &err);
+            if (NW_UNLIKELY(err || li >= fn->local_count)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            uint8_t lk = fn->local_kinds[li];
+            uint16_t slot = fn->local_slots[li];
+            if (lk == NW_VAL_REF) push_ref(vm, fr, &lv, vm->gc_stack_base[fr->gc_base_idx + slot]);
+            else push_scalar(vm, &lv, lk, is->scalars[fr->scalar_base + slot]);
+            OP_NEXT();
+        }
+
+        OP_CASE(L_21, case 0x21:) {
+            int err = 0;
+            uint32_t li = rd_uleb32(code, &pc, end, &err);
+            if (NW_UNLIKELY(err || li >= fn->local_count)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            uint8_t lk = fn->local_kinds[li];
+            uint16_t slot = fn->local_slots[li];
+            if (lk == NW_VAL_REF) {
+                vm->gc_stack_base[fr->gc_base_idx + slot] = pop_ref(vm, fr, &lv);
+            } else {
+                is->scalars[fr->scalar_base + slot] = pop_scalar(vm, fr, &lv);
             }
-            case 0x0C: {
-                uint32_t lbl = rd_uleb32(code, &fr->pc, end, &err);
-                if (err) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-                interp_branch(vm, fr, &lf, &lv, &lc, &ls, lbl);
-                break;
+            OP_NEXT();
+        }
+
+        OP_CASE(L_22, case 0x22:) {
+            int err = 0;
+            uint32_t li = rd_uleb32(code, &pc, end, &err);
+            if (NW_UNLIKELY(err || li >= fn->local_count)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            if (NW_UNLIKELY(lv <= fr->cur_entry_vsp)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            uint8_t lk = fn->local_kinds[li];
+            uint16_t slot = fn->local_slots[li];
+            const InterpVal *top = &is->vals[lv - 1u];
+            if (lk == NW_VAL_REF) {
+                if (NW_UNLIKELY(top->kind != NW_VAL_REF)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+                vm->gc_stack_base[fr->gc_base_idx + slot] = vm->gc_stack_base[fr->gc_base_idx + top->gc_slot];
+            } else {
+                if (NW_UNLIKELY(top->kind == NW_VAL_REF)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+                is->scalars[fr->scalar_base + slot] = top->val;
             }
-            case 0x0D: {
-                uint32_t lbl = rd_uleb32(code, &fr->pc, end, &err);
-                if (err) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-                if ((uint32_t)pop_scalar(vm, fr, &lv) != 0) {
-                    interp_branch(vm, fr, &lf, &lv, &lc, &ls, lbl);
-                }
-                break;
+            OP_NEXT();
+        }
+
+        OP_CASE(L_23, case 0x23:) {
+            int err = 0;
+            uint32_t gi = rd_uleb32(code, &pc, end, &err);
+            if (NW_UNLIKELY(err || gi >= fr->mod->global_count)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            uint32_t ggid = fr->mod->global_map[gi];
+            NwGlobalMeta gm = vm->global_metas[ggid];
+            uint64_t v = vm->globals[ggid];
+            if (NW_UNLIKELY((gm.flags & 2u) && v == NW_REF_UNINIT)) {
+                v = nw_eval_lazy_global(vm, ggid, cur_gc_sp(vm, fr));
             }
-            case 0x0E: {
-                uint32_t n = rd_uleb32(code, &fr->pc, end, &err);
-                if (err || n > end - fr->pc || n > 65536u) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-                uint32_t idx = (uint32_t)pop_scalar(vm, fr, &lv);
-                uint32_t chosen = 0;
-                for (uint32_t i = 0; i <= n && !err; i++) {
-                    uint32_t l = rd_uleb32(code, &fr->pc, end, &err);
-                    if (i == (idx < n ? idx : n)) chosen = l;
-                }
-                if (err) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-                interp_branch(vm, fr, &lf, &lv, &lc, &ls, chosen);
-                break;
+            if (gm.kind == NW_VAL_REF) push_ref(vm, fr, &lv, (uint32_t)v);
+            else push_scalar(vm, &lv, gm.kind, v);
+            OP_NEXT();
+        }
+
+        OP_CASE(L_24, case 0x24:) {
+            int err = 0;
+            uint32_t gi = rd_uleb32(code, &pc, end, &err);
+            if (NW_UNLIKELY(err || gi >= fr->mod->global_count)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            uint32_t ggid = fr->mod->global_map[gi];
+            NwGlobalMeta gm = vm->global_metas[ggid];
+            vm->globals[ggid] = pop_typed(vm, fr, &lv, gm.kind == NW_VAL_REF);
+            OP_NEXT();
+        }
+
+        OP_CASE(L_25, case 0x25:) {
+            int err = 0;
+            uint32_t tidx = rd_uleb32(code, &pc, end, &err);
+            if (NW_UNLIKELY(err || tidx != 0)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            uint32_t idx = (uint32_t)pop_scalar(vm, fr, &lv);
+            if (NW_UNLIKELY(!vm->has_table || idx >= vm->table_size)) nw_vm_trap(vm, NW_TRAP_OOB_ARRAY);
+            push_ref(vm, fr, &lv, vm->table_funcs[idx]);
+            OP_NEXT();
+        }
+
+        OP_CASE(L_26, case 0x26:) {
+            int err = 0;
+            uint32_t tidx = rd_uleb32(code, &pc, end, &err);
+            if (NW_UNLIKELY(err || tidx != 0)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            uint32_t val = pop_ref(vm, fr, &lv);
+            uint32_t idx = (uint32_t)pop_scalar(vm, fr, &lv);
+            nw_hlp_table_set(vm, idx, val);
+            OP_NEXT();
+        }
+
+        OP_CASE(L_3F, case 0x3F:)
+            if (NW_UNLIKELY(pc >= end || code[pc++] != 0)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            push_scalar(vm, &lv, NW_VAL_I32, (uint32_t)(vm->mem_size >> 16));
+            OP_NEXT();
+
+        OP_CASE(L_40, case 0x40:) {
+            if (NW_UNLIKELY(pc >= end || code[pc++] != 0)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            uint32_t d = (uint32_t)pop_scalar(vm, fr, &lv);
+            push_scalar(vm, &lv, NW_VAL_I32, (uint32_t)nw_mem_grow(vm, d));
+            OP_NEXT();
+        }
+
+        OP_CASE(L_41, case 0x41:) {
+            int err = 0;
+            int32_t v = rd_sleb32(code, &pc, end, &err);
+            if (NW_UNLIKELY(err)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            push_scalar(vm, &lv, NW_VAL_I32, (uint32_t)v);
+            OP_NEXT();
+        }
+
+        OP_CASE(L_42, case 0x42:) {
+            int err = 0;
+            int64_t v = rd_sleb64(code, &pc, end, &err);
+            if (NW_UNLIKELY(err)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            push_scalar(vm, &lv, NW_VAL_I64, (uint64_t)v);
+            OP_NEXT();
+        }
+
+        OP_CASE(L_43, case 0x43:) {
+            if (NW_UNLIKELY(pc + 4 > end)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            uint32_t v; memcpy(&v, code + pc, 4); pc += 4;
+            push_scalar(vm, &lv, NW_VAL_F32, v);
+            OP_NEXT();
+        }
+
+        OP_CASE(L_44, case 0x44:) {
+            if (NW_UNLIKELY(pc + 8 > end)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            uint64_t v; memcpy(&v, code + pc, 8); pc += 8;
+            push_scalar(vm, &lv, NW_VAL_F64, v);
+            OP_NEXT();
+        }
+
+        OP_CASE(L_45, case 0x45:) {
+            if (NW_UNLIKELY(lv <= fr->cur_entry_vsp || is->vals[lv - 1u].kind == NW_VAL_REF)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            InterpVal *va = &is->vals[lv - 1u];
+            va->val = ((uint32_t)va->val == 0u) ? 1u : 0u;
+            va->kind = NW_VAL_I32;
+            OP_NEXT();
+        }
+        OP_CASE(L_46, case 0x46:) INTERP_BINOP_I32(a == b); OP_NEXT();
+        OP_CASE(L_47, case 0x47:) INTERP_BINOP_I32(a != b); OP_NEXT();
+        OP_CASE(L_48, case 0x48:) INTERP_BINOP_I32((int32_t)a < (int32_t)b); OP_NEXT();
+        OP_CASE(L_49, case 0x49:) INTERP_BINOP_I32(a < b); OP_NEXT();
+        OP_CASE(L_4A, case 0x4A:) INTERP_BINOP_I32((int32_t)a > (int32_t)b); OP_NEXT();
+        OP_CASE(L_4B, case 0x4B:) INTERP_BINOP_I32(a > b); OP_NEXT();
+        OP_CASE(L_4C, case 0x4C:) INTERP_BINOP_I32((int32_t)a <= (int32_t)b); OP_NEXT();
+        OP_CASE(L_4D, case 0x4D:) INTERP_BINOP_I32(a <= b); OP_NEXT();
+        OP_CASE(L_4E, case 0x4E:) INTERP_BINOP_I32((int32_t)a >= (int32_t)b); OP_NEXT();
+        OP_CASE(L_4F, case 0x4F:) INTERP_BINOP_I32(a >= b); OP_NEXT();
+
+        OP_CASE(L_50, case 0x50:) {
+            if (NW_UNLIKELY(lv <= fr->cur_entry_vsp || is->vals[lv - 1u].kind == NW_VAL_REF)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            InterpVal *va = &is->vals[lv - 1u];
+            va->val = (va->val == 0ULL) ? 1u : 0u;
+            va->kind = NW_VAL_I32;
+            OP_NEXT();
+        }
+        OP_CASE(L_51, case 0x51:) INTERP_BINOP_I64(a == b, NW_VAL_I32); OP_NEXT();
+        OP_CASE(L_52, case 0x52:) INTERP_BINOP_I64(a != b, NW_VAL_I32); OP_NEXT();
+        OP_CASE(L_53, case 0x53:) INTERP_BINOP_I64((int64_t)a < (int64_t)b, NW_VAL_I32); OP_NEXT();
+        OP_CASE(L_54, case 0x54:) INTERP_BINOP_I64(a < b, NW_VAL_I32); OP_NEXT();
+        OP_CASE(L_55, case 0x55:) INTERP_BINOP_I64((int64_t)a > (int64_t)b, NW_VAL_I32); OP_NEXT();
+        OP_CASE(L_56, case 0x56:) INTERP_BINOP_I64(a > b, NW_VAL_I32); OP_NEXT();
+        OP_CASE(L_57, case 0x57:) INTERP_BINOP_I64((int64_t)a <= (int64_t)b, NW_VAL_I32); OP_NEXT();
+        OP_CASE(L_58, case 0x58:) INTERP_BINOP_I64(a <= b, NW_VAL_I32); OP_NEXT();
+        OP_CASE(L_59, case 0x59:) INTERP_BINOP_I64((int64_t)a >= (int64_t)b, NW_VAL_I32); OP_NEXT();
+        OP_CASE(L_5A, case 0x5A:) INTERP_BINOP_I64(a >= b, NW_VAL_I32); OP_NEXT();
+        OP_CASE(L_6A, case 0x6A:) INTERP_BINOP_I32(a + b); OP_NEXT();
+        OP_CASE(L_6B, case 0x6B:) INTERP_BINOP_I32(a - b); OP_NEXT();
+        OP_CASE(L_6C, case 0x6C:) INTERP_BINOP_I32(a * b); OP_NEXT();
+        OP_CASE(L_71, case 0x71:) INTERP_BINOP_I32(a & b); OP_NEXT();
+        OP_CASE(L_72, case 0x72:) INTERP_BINOP_I32(a | b); OP_NEXT();
+        OP_CASE(L_73, case 0x73:) INTERP_BINOP_I32(a ^ b); OP_NEXT();
+        OP_CASE(L_74, case 0x74:) INTERP_BINOP_I32(a << (b & 31u)); OP_NEXT();
+        OP_CASE(L_75, case 0x75:) INTERP_BINOP_I32((uint32_t)((int32_t)a >> (b & 31u))); OP_NEXT();
+        OP_CASE(L_76, case 0x76:) INTERP_BINOP_I32(a >> (b & 31u)); OP_NEXT();
+        OP_CASE(L_7C, case 0x7C:) INTERP_BINOP_I64(a + b, NW_VAL_I64); OP_NEXT();
+        OP_CASE(L_7D, case 0x7D:) INTERP_BINOP_I64(a - b, NW_VAL_I64); OP_NEXT();
+        OP_CASE(L_7E, case 0x7E:) INTERP_BINOP_I64(a * b, NW_VAL_I64); OP_NEXT();
+        OP_CASE(L_83, case 0x83:) INTERP_BINOP_I64(a & b, NW_VAL_I64); OP_NEXT();
+        OP_CASE(L_84, case 0x84:) INTERP_BINOP_I64(a | b, NW_VAL_I64); OP_NEXT();
+        OP_CASE(L_85, case 0x85:) INTERP_BINOP_I64(a ^ b, NW_VAL_I64); OP_NEXT();
+        OP_CASE(L_86, case 0x86:) INTERP_BINOP_I64(a << (b & 63u), NW_VAL_I64); OP_NEXT();
+        OP_CASE(L_87, case 0x87:) INTERP_BINOP_I64((uint64_t)((int64_t)a >> (b & 63u)), NW_VAL_I64); OP_NEXT();
+        OP_CASE(L_88, case 0x88:) INTERP_BINOP_I64(a >> (b & 63u), NW_VAL_I64); OP_NEXT();
+
+        OP_CASE(L_A7, case 0xA7:) {
+            if (NW_UNLIKELY(lv <= fr->cur_entry_vsp || is->vals[lv - 1u].kind == NW_VAL_REF)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            InterpVal *va = &is->vals[lv - 1u];
+            va->val = (uint32_t)va->val;
+            va->kind = NW_VAL_I32;
+            OP_NEXT();
+        }
+        OP_CASE(L_AC, case 0xAC:) {
+            if (NW_UNLIKELY(lv <= fr->cur_entry_vsp || is->vals[lv - 1u].kind == NW_VAL_REF)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            InterpVal *va = &is->vals[lv - 1u];
+            va->val = (uint64_t)(int64_t)(int32_t)va->val;
+            va->kind = NW_VAL_I64;
+            OP_NEXT();
+        }
+        OP_CASE(L_AD, case 0xAD:) {
+            if (NW_UNLIKELY(lv <= fr->cur_entry_vsp || is->vals[lv - 1u].kind == NW_VAL_REF)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            InterpVal *va = &is->vals[lv - 1u];
+            va->val = (uint64_t)(uint32_t)va->val;
+            va->kind = NW_VAL_I64;
+            OP_NEXT();
+        }
+
+        OP_CASE(L_D0, case 0xD0:) {
+            int err = 0;
+            (void)rd_sleb32(code, &pc, end, &err);
+            if (NW_UNLIKELY(err)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            push_ref(vm, fr, &lv, NW_REF_NULL);
+            OP_NEXT();
+        }
+        OP_CASE(L_D1, case 0xD1:) {
+            if (NW_UNLIKELY(lv <= fr->cur_entry_vsp || is->vals[lv - 1u].kind != NW_VAL_REF)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            InterpVal *top = &is->vals[lv - 1u];
+            uint32_t gs = top->gc_slot;
+            uint32_t abs_slot = fr->gc_base_idx + gs;
+            uint32_t r = vm->gc_stack_base[abs_slot];
+            vm->gc_stack_base[abs_slot] = 0;
+            if (gs + 1u == fr->gc_top) fr->gc_top--;
+            top->val = (r == NW_REF_NULL) ? 1u : 0u;
+            top->gc_slot = 0;
+            top->kind = NW_VAL_I32;
+            OP_NEXT();
+        }
+        OP_CASE(L_D2, case 0xD2:) {
+            int err = 0;
+            uint32_t lfi = rd_uleb32(code, &pc, end, &err);
+            if (NW_UNLIKELY(err || lfi >= fr->mod->func_count)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            push_ref(vm, fr, &lv, NW_MAKE_FUNC(fr->mod->func_map[lfi]));
+            OP_NEXT();
+        }
+        OP_CASE(L_D3, case 0xD3:) {
+            uint32_t b = pop_ref(vm, fr, &lv);
+            if (NW_UNLIKELY(lv <= fr->cur_entry_vsp || is->vals[lv - 1u].kind != NW_VAL_REF)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            InterpVal *top = &is->vals[lv - 1u];
+            uint32_t gs = top->gc_slot;
+            uint32_t abs_slot = fr->gc_base_idx + gs;
+            uint32_t a = vm->gc_stack_base[abs_slot];
+            vm->gc_stack_base[abs_slot] = 0;
+            if (gs + 1u == fr->gc_top) fr->gc_top--;
+            top->val = (a == b) ? 1u : 0u;
+            top->gc_slot = 0;
+            top->kind = NW_VAL_I32;
+            OP_NEXT();
+        }
+        OP_CASE(L_D4, case 0xD4:) {
+            if (NW_UNLIKELY(lv <= fr->cur_entry_vsp || is->vals[lv - 1u].kind != NW_VAL_REF)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            uint32_t r = vm->gc_stack_base[fr->gc_base_idx + is->vals[lv - 1u].gc_slot];
+            if (NW_UNLIKELY(r == NW_REF_NULL)) nw_vm_trap(vm, NW_TRAP_NULL_REF);
+            OP_NEXT();
+        }
+        OP_CASE(L_D5, case 0xD5:) {
+            int err = 0;
+            uint32_t lbl = rd_uleb32(code, &pc, end, &err);
+            if (NW_UNLIKELY(err || lv <= fr->cur_entry_vsp || is->vals[lv - 1u].kind != NW_VAL_REF)) {
+                nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
             }
-            case 0x0F: {
-                uint32_t lbl = (lc - fr->ctrl_base) - 1u;
-                interp_branch(vm, fr, &lf, &lv, &lc, &ls, lbl);
-                break;
+            uint32_t r = vm->gc_stack_base[fr->gc_base_idx + is->vals[lv - 1u].gc_slot];
+            if (r == NW_REF_NULL) {
+                (void)pop_ref(vm, fr, &lv);
+                INTERP_DO_BRANCH(lbl);
             }
-            case 0x10: case 0x12: {
-                uint32_t lfi = rd_uleb32(code, &fr->pc, end, &err);
-                if (err || lfi >= fr->mod->func_count) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-                interp_call_func(vm, fr->mod->func_map[lfi], &lf, &lv, &lc, &ls, op == 0x12);
-                break;
+            OP_NEXT();
+        }
+        OP_CASE(L_D6, case 0xD6:) {
+            int err = 0;
+            uint32_t lbl = rd_uleb32(code, &pc, end, &err);
+            if (NW_UNLIKELY(err || lv <= fr->cur_entry_vsp || is->vals[lv - 1u].kind != NW_VAL_REF)) {
+                nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
             }
-            case 0x11: case 0x13: {
-                uint32_t lti = rd_uleb32(code, &fr->pc, end, &err);
-                uint32_t tab = rd_uleb32(code, &fr->pc, end, &err);
-                if (err || tab != 0) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-                uint32_t ctid = interp_type_id(vm, fr, lti, NW_TYPE_FUNC);
-                uint32_t tidx = (uint32_t)pop_scalar(vm, fr, &lv);
-                uint32_t fid = nw_hlp_table_lookup(vm, tidx, ctid);
-                interp_call_func(vm, fid, &lf, &lv, &lc, &ls, op == 0x13);
-                break;
+            uint32_t r = vm->gc_stack_base[fr->gc_base_idx + is->vals[lv - 1u].gc_slot];
+            if (r != NW_REF_NULL) {
+                INTERP_DO_BRANCH(lbl);
+            } else {
+                (void)pop_ref(vm, fr, &lv);
             }
-            case 0x14: case 0x15: {
-                uint32_t lti = rd_uleb32(code, &fr->pc, end, &err);
-                if (err) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-                uint32_t ctid = interp_type_id(vm, fr, lti, NW_TYPE_FUNC);
-                uint32_t fref = pop_ref(vm, fr, &lv);
-                uint32_t fid = nw_hlp_call_ref_lookup(vm, fref, ctid);
-                interp_call_func(vm, fid, &lf, &lv, &lc, &ls, op == 0x15);
-                break;
-            }
-            case 0x1A: (void)pop_val(vm, fr, &lv, NULL); break;
-            case 0x1B: case 0x1C: {
-                if (op == 0x1C) {
-                    uint32_t n = rd_uleb32(code, &fr->pc, end, &err);
-                    if (err || n > end - fr->pc || n > 64u) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-                    for (uint32_t i = 0; i < n && !err; i++) (void)rd_valtype(code, &fr->pc, end, &err);
-                    if (err) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-                }
-                uint32_t c = (uint32_t)pop_scalar(vm, fr, &lv);
-                uint8_t k2 = 0, k1 = 0;
-                uint64_t v2 = pop_val(vm, fr, &lv, &k2);
-                uint64_t v1 = pop_val(vm, fr, &lv, &k1);
-                if ((k1 == NW_VAL_REF) != (k2 == NW_VAL_REF)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-                uint64_t chosen = c ? v1 : v2;
-                if (k1 == NW_VAL_REF) push_ref(vm, fr, &lv, (uint32_t)chosen);
-                else push_scalar(vm, &lv, k1, chosen);
-                break;
-            }
-            case 0x20: {
-                uint32_t li = rd_uleb32(code, &fr->pc, end, &err);
-                if (err || li >= fn->local_count) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-                uint8_t lk = fn->local_kinds[li];
-                uint16_t slot = fn->local_slots[li];
-                if (lk == NW_VAL_REF) push_ref(vm, fr, &lv, vm->gc_stack_base[fr->gc_base_idx + slot]);
-                else push_scalar(vm, &lv, lk, is->scalars[fr->scalar_base + slot]);
-                break;
-            }
-            case 0x21: case 0x22: {
-                uint32_t li = rd_uleb32(code, &fr->pc, end, &err);
-                if (err || li >= fn->local_count) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-                uint8_t lk = fn->local_kinds[li];
-                uint16_t slot = fn->local_slots[li];
-                uint64_t val = 0;
-                if (op == 0x21) {
-                    val = pop_typed(vm, fr, &lv, lk == NW_VAL_REF);
-                } else {
-                    if (lv <= fr->cur_entry_vsp) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-                    if ((is->vals[lv - 1u].kind == NW_VAL_REF) != (lk == NW_VAL_REF)) {
+            OP_NEXT();
+        }
+
+        /* Hot WasmGC (0xFB) instructions inlined directly with local pc & in-place stack updates */
+        OP_CASE(L_FB, case 0xFB:) {
+            int err = 0;
+            uint32_t sub = rd_uleb32(code, &pc, end, &err);
+            if (NW_UNLIKELY(err)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            switch (sub) {
+                case 2: case 3: case 4: {
+                    uint32_t ltid = rd_uleb32(code, &pc, end, &err);
+                    uint32_t fidx = rd_uleb32(code, &pc, end, &err);
+                    if (NW_UNLIKELY(err || lv <= fr->cur_entry_vsp || is->vals[lv - 1u].kind != NW_VAL_REF)) {
                         nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
                     }
-                    val = peek_val(vm, fr, lv - 1u);
+                    uint32_t ctid = interp_type_id(vm, fr, ltid, NW_TYPE_STRUCT);
+                    const NwCanonType *ct = &vm->types[ctid];
+                    if (NW_UNLIKELY(fidx >= ct->count)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+                    InterpVal *top = &is->vals[lv - 1u];
+                    uint32_t gs = top->gc_slot;
+                    uint32_t abs_slot = fr->gc_base_idx + gs;
+                    uint32_t ref = vm->gc_stack_base[abs_slot];
+                    interp_check_obj_type(vm, ref, ctid);
+                    NwFieldDesc fd = vm->fields[ct->data_off + fidx];
+                    if (fd.kind == NW_VAL_REF) {
+                        uint32_t fv;
+                        memcpy(&fv, vm->gc_base + ref + fd.offset, 4);
+                        vm->gc_stack_base[abs_slot] = fv;
+                    } else {
+                        uint8_t rk = NW_VAL_I32;
+                        uint64_t v = load_typed_field(vm->gc_base + ref + fd.offset, fd.kind, sub == 3, &rk);
+                        vm->gc_stack_base[abs_slot] = 0;
+                        if (gs + 1u == fr->gc_top) fr->gc_top--;
+                        top->val = v;
+                        top->gc_slot = 0;
+                        top->kind = rk;
+                    }
+                    break;
                 }
-                if (lk == NW_VAL_REF) vm->gc_stack_base[fr->gc_base_idx + slot] = (uint32_t)val;
-                else is->scalars[fr->scalar_base + slot] = val;
-                break;
-            }
-            case 0x23: {
-                uint32_t gi = rd_uleb32(code, &fr->pc, end, &err);
-                if (err || gi >= fr->mod->global_count) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-                uint32_t ggid = fr->mod->global_map[gi];
-                NwGlobalMeta gm = vm->global_metas[ggid];
-                uint64_t v = vm->globals[ggid];
-                if ((gm.flags & 2u) && v == NW_REF_UNINIT) {
-                    v = nw_eval_lazy_global(vm, ggid, cur_gc_sp(vm, fr));
+                case 5: {
+                    uint32_t ltid = rd_uleb32(code, &pc, end, &err);
+                    uint32_t fidx = rd_uleb32(code, &pc, end, &err);
+                    if (NW_UNLIKELY(err)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+                    uint32_t ctid = interp_type_id(vm, fr, ltid, NW_TYPE_STRUCT);
+                    const NwCanonType *ct = &vm->types[ctid];
+                    if (NW_UNLIKELY(fidx >= ct->count)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+                    NwFieldDesc fd = vm->fields[ct->data_off + fidx];
+                    uint64_t val = (fd.kind == NW_VAL_REF)
+                        ? (uint64_t)pop_ref(vm, fr, &lv)
+                        : pop_scalar(vm, fr, &lv);
+                    uint32_t ref = pop_ref(vm, fr, &lv);
+                    interp_check_obj_type(vm, ref, ctid);
+                    store_typed_field(vm->gc_base + ref + fd.offset, fd.kind, val);
+                    break;
                 }
-                if (gm.kind == NW_VAL_REF) push_ref(vm, fr, &lv, (uint32_t)v);
-                else push_scalar(vm, &lv, gm.kind, v);
-                break;
-            }
-            case 0x24: {
-                uint32_t gi = rd_uleb32(code, &fr->pc, end, &err);
-                if (err || gi >= fr->mod->global_count) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-                uint32_t ggid = fr->mod->global_map[gi];
-                NwGlobalMeta gm = vm->global_metas[ggid];
-                vm->globals[ggid] = pop_typed(vm, fr, &lv, gm.kind == NW_VAL_REF);
-                break;
-            }
-            case 0x25: {
-                uint32_t tidx = rd_uleb32(code, &fr->pc, end, &err);
-                if (err || tidx != 0) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-                uint32_t idx = (uint32_t)pop_scalar(vm, fr, &lv);
-                if (!vm->has_table || idx >= vm->table_size) nw_vm_trap(vm, NW_TRAP_OOB_ARRAY);
-                push_ref(vm, fr, &lv, vm->table_funcs[idx]);
-                break;
-            }
-            case 0x26: {
-                uint32_t tidx = rd_uleb32(code, &fr->pc, end, &err);
-                if (err || tidx != 0) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-                uint32_t val = pop_ref(vm, fr, &lv);
-                uint32_t idx = (uint32_t)pop_scalar(vm, fr, &lv);
-                nw_hlp_table_set(vm, idx, val);
-                break;
-            }
-            case 0x3F: {
-                if (fr->pc >= end || code[fr->pc++] != 0) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-                push_scalar(vm, &lv, NW_VAL_I32, (uint32_t)(vm->mem_size >> 16));
-                break;
-            }
-            case 0x40: {
-                if (fr->pc >= end || code[fr->pc++] != 0) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-                uint32_t d = (uint32_t)pop_scalar(vm, fr, &lv);
-                push_scalar(vm, &lv, NW_VAL_I32, (uint32_t)nw_mem_grow(vm, d));
-                break;
-            }
-            case 0x41: {
-                int32_t v = rd_sleb32(code, &fr->pc, end, &err);
-                if (err) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-                push_scalar(vm, &lv, NW_VAL_I32, (uint32_t)v); break;
-            }
-            case 0x42: {
-                int64_t v = rd_sleb64(code, &fr->pc, end, &err);
-                if (err) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-                push_scalar(vm, &lv, NW_VAL_I64, (uint64_t)v); break;
-            }
-            case 0x43: {
-                if (fr->pc + 4 > end) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-                uint32_t v; memcpy(&v, code + fr->pc, 4); fr->pc += 4; push_scalar(vm, &lv, NW_VAL_F32, v); break;
-            }
-            case 0x44: {
-                if (fr->pc + 8 > end) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-                uint64_t v; memcpy(&v, code + fr->pc, 8); fr->pc += 8; push_scalar(vm, &lv, NW_VAL_F64, v); break;
-            }
-            case 0xD0: (void)rd_sleb32(code, &fr->pc, end, &err); if (err) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR); push_ref(vm, fr, &lv, NW_REF_NULL); break;
-            case 0xD1: { uint32_t r = pop_ref(vm, fr, &lv); push_scalar(vm, &lv, NW_VAL_I32, r == NW_REF_NULL ? 1u : 0u); break; }
-            case 0xD2: {
-                uint32_t lfi = rd_uleb32(code, &fr->pc, end, &err);
-                if (err || lfi >= fr->mod->func_count) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-                push_ref(vm, fr, &lv, NW_MAKE_FUNC(fr->mod->func_map[lfi])); break;
-            }
-            case 0xD3: { uint32_t b = pop_ref(vm, fr, &lv), a = pop_ref(vm, fr, &lv); push_scalar(vm, &lv, NW_VAL_I32, a == b ? 1u : 0u); break; }
-            case 0xD4: { uint32_t r = pop_ref(vm, fr, &lv); if (r == NW_REF_NULL) nw_vm_trap(vm, NW_TRAP_NULL_REF); push_ref(vm, fr, &lv, r); break; }
-            case 0xD5: {
-                uint32_t lbl = rd_uleb32(code, &fr->pc, end, &err);
-                if (err) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-                uint32_t r = pop_ref(vm, fr, &lv);
-                if (r == NW_REF_NULL) interp_branch(vm, fr, &lf, &lv, &lc, &ls, lbl);
-                else push_ref(vm, fr, &lv, r);
-                break;
-            }
-            case 0xD6: {
-                uint32_t lbl = rd_uleb32(code, &fr->pc, end, &err);
-                if (err || lv <= fr->cur_entry_vsp || is->vals[lv - 1u].kind != NW_VAL_REF) {
-                    nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+                case 11: case 12: case 13: {
+                    uint32_t ltid = rd_uleb32(code, &pc, end, &err);
+                    if (NW_UNLIKELY(err || lv < fr->cur_entry_vsp + 2u)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+                    InterpVal *vidx = &is->vals[lv - 1u];
+                    InterpVal *top = &is->vals[lv - 2u];
+                    if (NW_UNLIKELY(vidx->kind == NW_VAL_REF || top->kind != NW_VAL_REF)) {
+                        nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+                    }
+                    uint32_t ctid = interp_type_id(vm, fr, ltid, NW_TYPE_ARRAY);
+                    const NwCanonType *ct = &vm->types[ctid];
+                    uint32_t idx = (uint32_t)vidx->val;
+                    uint32_t gs = top->gc_slot;
+                    uint32_t abs_slot = fr->gc_base_idx + gs;
+                    uint32_t ref = vm->gc_stack_base[abs_slot];
+                    interp_check_obj_type(vm, ref, ctid);
+                    NwObjHeader *h = (NwObjHeader *)(vm->gc_base + ref);
+                    if (NW_UNLIKELY(idx >= h->len_or_aux)) nw_vm_trap(vm, NW_TRAP_OOB_ARRAY);
+                    lv--;
+                    uint8_t ek = (uint8_t)ct->size_bytes;
+                    const uint8_t *ep = vm->gc_base + ref + NW_OBJ_HDR_BYTES + (size_t)idx * ct->count;
+                    if (ek == NW_VAL_REF) {
+                        uint32_t fv;
+                        memcpy(&fv, ep, 4);
+                        vm->gc_stack_base[abs_slot] = fv;
+                    } else {
+                        uint8_t rk = NW_VAL_I32;
+                        uint64_t v = load_typed_field(ep, ek, sub == 12, &rk);
+                        vm->gc_stack_base[abs_slot] = 0;
+                        if (gs + 1u == fr->gc_top) fr->gc_top--;
+                        top->val = v;
+                        top->gc_slot = 0;
+                        top->kind = rk;
+                    }
+                    break;
                 }
-                uint32_t r = (uint32_t)peek_val(vm, fr, lv - 1u);
-                if (r != NW_REF_NULL) interp_branch(vm, fr, &lf, &lv, &lc, &ls, lbl);
-                else (void)pop_val(vm, fr, &lv, NULL);
-                break;
-            }
-            case 0xFB: interp_exec_gc(vm, fr, &lf, &lv, &lc, &ls); break;
-            case 0xFC: interp_exec_misc(vm, fr, &lv); break;
-            default:
-                if (op >= 0x28 && op <= 0x3E) {
-                    (void)rd_uleb32(code, &fr->pc, end, &err);
-                    uint32_t moff = rd_uleb32(code, &fr->pc, end, &err);
-                    if (err) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
-                    interp_exec_mem(vm, fr, &lv, op, moff);
-                } else if (op >= 0x45 && op <= 0xC4) {
-                    interp_exec_numeric(vm, fr, &lv, op);
-                } else {
-                    nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+                case 14: {
+                    uint32_t ltid = rd_uleb32(code, &pc, end, &err);
+                    if (NW_UNLIKELY(err)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+                    uint32_t ctid = interp_type_id(vm, fr, ltid, NW_TYPE_ARRAY);
+                    const NwCanonType *ct = &vm->types[ctid];
+                    uint8_t ek = (uint8_t)ct->size_bytes;
+                    uint64_t val = (ek == NW_VAL_REF)
+                        ? (uint64_t)pop_ref(vm, fr, &lv)
+                        : pop_scalar(vm, fr, &lv);
+                    uint32_t idx = (uint32_t)pop_scalar(vm, fr, &lv);
+                    uint32_t ref = pop_ref(vm, fr, &lv);
+                    interp_check_obj_type(vm, ref, ctid);
+                    NwObjHeader *h = (NwObjHeader *)(vm->gc_base + ref);
+                    if (NW_UNLIKELY(idx >= h->len_or_aux)) nw_vm_trap(vm, NW_TRAP_OOB_ARRAY);
+                    store_typed_field(vm->gc_base + ref + NW_OBJ_HDR_BYTES + (size_t)idx * ct->count, ek, val);
+                    break;
                 }
-                break;
+                case 15: {
+                    if (NW_UNLIKELY(lv <= fr->cur_entry_vsp || is->vals[lv - 1u].kind != NW_VAL_REF)) {
+                        nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+                    }
+                    InterpVal *top = &is->vals[lv - 1u];
+                    uint32_t gs = top->gc_slot;
+                    uint32_t abs_slot = fr->gc_base_idx + gs;
+                    uint32_t ref = vm->gc_stack_base[abs_slot];
+                    uint32_t alen;
+                    if (NW_LIKELY(NW_REF_IS_HEAP(ref))) {
+                        NwObjHeader *h = (NwObjHeader *)(vm->gc_base + ref);
+                        uint32_t tid = h->type_word & NW_TYPE_ID_MASK;
+                        if (NW_LIKELY(tid < vm->type_count && nw_ct_kind(&vm->types[tid]) == NW_TYPE_ARRAY)) {
+                            alen = h->len_or_aux;
+                        } else {
+                            alen = nw_hlp_array_len(vm, ref);
+                        }
+                    } else {
+                        alen = nw_hlp_array_len(vm, ref);
+                    }
+                    vm->gc_stack_base[abs_slot] = 0;
+                    if (gs + 1u == fr->gc_top) fr->gc_top--;
+                    top->val = alen;
+                    top->gc_slot = 0;
+                    top->kind = NW_VAL_I32;
+                    break;
+                }
+                case 20: case 21: {
+                    int32_t ht = rd_sleb32(code, &pc, end, &err);
+                    if (NW_UNLIKELY(err || lv <= fr->cur_entry_vsp || is->vals[lv - 1u].kind != NW_VAL_REF)) {
+                        nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+                    }
+                    int32_t target_ht = interp_heap_type(vm, fr, ht);
+                    InterpVal *top = &is->vals[lv - 1u];
+                    uint32_t gs = top->gc_slot;
+                    uint32_t abs_slot = fr->gc_base_idx + gs;
+                    uint32_t ref = vm->gc_stack_base[abs_slot];
+                    vm->gc_stack_base[abs_slot] = 0;
+                    if (gs + 1u == fr->gc_top) fr->gc_top--;
+                    top->val = (uint32_t)interp_ref_test_fast(vm, ref, target_ht, sub == 21);
+                    top->gc_slot = 0;
+                    top->kind = NW_VAL_I32;
+                    break;
+                }
+                case 22: case 23: {
+                    int32_t ht = rd_sleb32(code, &pc, end, &err);
+                    if (NW_UNLIKELY(err || lv <= fr->cur_entry_vsp || is->vals[lv - 1u].kind != NW_VAL_REF)) {
+                        nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+                    }
+                    int32_t target_ht = interp_heap_type(vm, fr, ht);
+                    uint32_t ref = vm->gc_stack_base[fr->gc_base_idx + is->vals[lv - 1u].gc_slot];
+                    if (NW_UNLIKELY(!interp_ref_test_fast(vm, ref, target_ht, sub == 23))) {
+                        nw_vm_trap(vm, NW_TRAP_BAD_CAST);
+                    }
+                    break;
+                }
+                default: {
+                    uint32_t prev_lf = lf;
+                    fr->pc = pc;
+                    interp_exec_gc_slow(vm, fr, &lf, &lv, &lc, &ls, sub);
+                    if (NW_UNLIKELY(lf != prev_lf)) { INTERP_RELOAD_FRAME(); } else { pc = fr->pc; }
+                    break;
+                }
+            }
+            OP_NEXT();
+        }
+
+        OP_CASE(L_FC, case 0xFC:)
+            fr->pc = pc;
+            interp_exec_misc(vm, fr, &lv);
+            pc = fr->pc;
+            OP_NEXT();
+
+        OP_CASE(L_MEM,
+            case 0x28: case 0x29: case 0x2A: case 0x2B: case 0x2C: case 0x2D: case 0x2E: case 0x2F:
+            case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35: case 0x36: case 0x37:
+            case 0x38: case 0x39: case 0x3A: case 0x3B: case 0x3C: case 0x3D: case 0x3E:) {
+            int err = 0;
+            (void)rd_uleb32(code, &pc, end, &err);
+            uint32_t moff = rd_uleb32(code, &pc, end, &err);
+            if (NW_UNLIKELY(err)) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+            interp_exec_mem(vm, fr, &lv, op, moff);
+            OP_NEXT();
+        }
+
+        OP_CASE(L_NUM, default:)
+#if !defined(__GNUC__) && !defined(__clang__)
+            if (op < 0x45 || op > 0xC4) nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+#endif
+            interp_exec_numeric(vm, fr, &lv, op);
+            OP_NEXT();
+
+#if defined(__GNUC__) || defined(__clang__)
+        L_BAD:
+            nw_vm_trap(vm, NW_TRAP_COMPILE_ERR);
+#else
         }
     }
+#endif
+
+interp_done:
+#undef OP_CASE
+#undef OP_NEXT
+#undef INTERP_DO_BRANCH
+#undef INTERP_BINOP_I64
+#undef INTERP_BINOP_I32
+#undef INTERP_RELOAD_FRAME
+
     *fsp_p = lf;
     *vsp_p = lv;
     *csp_p = lc;

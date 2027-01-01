@@ -12,6 +12,9 @@
 /* ============================================================================
  * NanoWasm: Ultra-lean, cross-platform, sandboxed WasmGC + EH runtime
  *   Backends: x86-64 lazy JIT (SysV & Win64), ARM64 lazy JIT (AAPCS64),
+ *             ARM32 (ARMv7-A + VFPv3-D16) lazy JIT (AAPCS),
+ *             x86-32 (i686 + SSE2) lazy JIT (cdecl),
+ *             RISC-V 64 (RV64IMAFD) lazy JIT (LP64D),
  *             Portable C11 WasmGC+EH Bytecode Interpreter (iOS & fallback)
  *
  * 32-bit Tagged Reference Encoding (uint32_t):
@@ -522,7 +525,7 @@ int      nw_type_is_subtype(const NwVM *vm, uint32_t actual_id, uint32_t expecte
 int      nw_ref_test_heap(const NwVM *vm, uint32_t ref, int32_t target_ht, int nullable);
 uint32_t nw_eval_lazy_global(NwVM *vm, uint32_t global_id, uint32_t *cur_gc_sp);
 
-/* Backend execution interface (implemented by jit_x64.c, jit_arm64.c, or interp.c) */
+/* Backend execution interface (implemented by jit_x64.c, jit_arm64.c, jit_arm32.c, jit_x86.c, jit_rv64.c, or interp.c) */
 int      nw_exec_init(NwVM *vm);
 void     nw_exec_destroy(NwVM *vm);
 uint32_t nw_exec_bind_builtin_host(NwVM *vm, uint32_t func_id, NwBuiltinHostFn fn, uint32_t nargs);
@@ -579,8 +582,23 @@ int64_t  nw_hlp_i64_trunc_sat_f32_s(uint32_t x);
 uint64_t nw_hlp_i64_trunc_sat_f32_u(uint32_t x);
 int64_t  nw_hlp_i64_trunc_sat_f64_s(uint64_t x);
 uint64_t nw_hlp_i64_trunc_sat_f64_u(uint64_t x);
+uint32_t nw_hlp_f32_convert_i64_s(int64_t x);
 uint32_t nw_hlp_f32_convert_i64_u(uint64_t x);
+uint64_t nw_hlp_f64_convert_i64_s(int64_t x);
 uint64_t nw_hlp_f64_convert_i64_u(uint64_t x);
+int32_t  nw_hlp_i32_div_s(NwVM *vm, int32_t a, int32_t b);
+uint32_t nw_hlp_i32_div_u(NwVM *vm, uint32_t a, uint32_t b);
+int32_t  nw_hlp_i32_rem_s(NwVM *vm, int32_t a, int32_t b);
+uint32_t nw_hlp_i32_rem_u(NwVM *vm, uint32_t a, uint32_t b);
+int64_t  nw_hlp_i64_div_s(int64_t a, int64_t b, NwVM *vm);
+uint64_t nw_hlp_i64_div_u(uint64_t a, uint64_t b, NwVM *vm);
+int64_t  nw_hlp_i64_rem_s(int64_t a, int64_t b, NwVM *vm);
+uint64_t nw_hlp_i64_rem_u(uint64_t a, uint64_t b, NwVM *vm);
+uint64_t nw_hlp_i64_shl(uint64_t a, uint64_t b);
+int64_t  nw_hlp_i64_shr_s(int64_t a, uint64_t b);
+uint64_t nw_hlp_i64_shr_u(uint64_t a, uint64_t b);
+uint64_t nw_hlp_i64_rotl(uint64_t a, uint64_t b);
+uint64_t nw_hlp_i64_rotr(uint64_t a, uint64_t b);
 void     nw_hlp_mem_copy(NwVM *vm, uint32_t dst, uint32_t src, uint32_t len);
 void     nw_hlp_mem_fill(NwVM *vm, uint32_t dst, uint32_t val, uint32_t len);
 void     nw_hlp_mem_init(NwVM *vm, uint32_t mod_id, uint32_t data_idx, uint32_t dst, uint32_t src, uint32_t len);

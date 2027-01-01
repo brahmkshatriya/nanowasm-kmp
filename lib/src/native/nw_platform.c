@@ -435,7 +435,7 @@ void nw_jit_flush_icache(void *addr, size_t size) {
     if (!addr || size == 0) return;
 #if defined(__APPLE__)
     sys_icache_invalidate(addr, size);
-#elif defined(__aarch64__) || defined(__arm__)
+#elif defined(__aarch64__) || defined(__arm__) || defined(__riscv)
     __builtin___clear_cache((char *)addr, (char *)addr + size);
 #endif
 }

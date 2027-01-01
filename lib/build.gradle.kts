@@ -17,7 +17,7 @@ plugins {
 group = property("GROUP").toString()
 version = providers.gradleProperty("VERSION")
     .orElse(providers.environmentVariable("NANOWASM_KMP_VERSION"))
-    .orElse("0.1.4")
+    .orElse("0.1.5")
     .get()
 
 val nanowasmBash = providers.environmentVariable("NANOWASM_BASH").orElse("bash")
@@ -38,6 +38,12 @@ val nativeCoreFiles = listOf(
     "src/native/jit_x64.c",
     "src/native/jit_arm64_emit.h",
     "src/native/jit_arm64.c",
+    "src/native/jit_arm32_emit.h",
+    "src/native/jit_arm32.c",
+    "src/native/jit_x86_emit.h",
+    "src/native/jit_x86.c",
+    "src/native/jit_rv64_emit.h",
+    "src/native/jit_rv64.c",
     "src/native/nanowasm_kmp.h",
     "src/native/nanowasm_kmp_api.c",
 ).map(project::file)

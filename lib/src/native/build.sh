@@ -17,6 +17,9 @@ CORE_SOURCES=(
     interp.c
     jit_x64.c
     jit_arm64.c
+    jit_arm32.c
+    jit_x86.c
+    jit_rv64.c
     nanowasm_kmp_api.c
 )
 

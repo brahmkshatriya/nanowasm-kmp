@@ -4,8 +4,8 @@
 #include <string.h>
 
 #define NW_PAGE_SIZE         65536u
-#define NW_GC_COMMIT_CHUNK   65536u
-#define NW_GC_INIT_THRESHOLD (384u * 1024u)
+#define NW_GC_COMMIT_CHUNK   (256u * 1024u)
+#define NW_GC_INIT_THRESHOLD (2u * 1024u * 1024u)
 #define NW_GC_STACK_SLOTS    32768u
 
 /* ---------- Linear Memory ---------- */
@@ -150,9 +150,11 @@ int nw_gc_init(NwVM *vm) {
     vm->gc_active_half = 0;
     vm->gc_committed[0] = 0;
     vm->gc_committed[1] = 0;
-    vm->gc_threshold = NW_GC_INIT_THRESHOLD;
+    uint32_t init_thresh = NW_GC_INIT_THRESHOLD;
+    if (init_thresh > space) init_thresh = space;
+    vm->gc_threshold = init_thresh;
 
-    if (!gc_ensure_committed(vm, 0, NW_GC_INIT_THRESHOLD)) {
+    if (!gc_ensure_committed(vm, 0, init_thresh)) {
         nw_vmem_release(arena, (size_t)space * 2u);
         vm->gc_base = NULL;
         return 0;
@@ -275,21 +277,32 @@ void nw_gc_collect(NwVM *vm, uint32_t *cur_gc_sp) {
         }
     }
 
-    if (vm->gc_committed[from_half] > 0) {
-        nw_vmem_decommit(vm->gc_base + from_base, vm->gc_committed[from_half]);
-        vm->gc_committed[from_half] = 0;
-    }
-
     uint32_t live_bytes = to_bump - (to_base + 8u);
     vm->gc_active_half = to_half;
     vm->gc_bump = to_bump;
     vm->gc_last_live_bytes = live_bytes;
     vm->gc_collections++;
 
-    uint32_t next_thresh = live_bytes * 2u + 256u * 1024u;
+    uint32_t next_thresh = live_bytes * 2u + 1024u * 1024u;
     if (next_thresh < NW_GC_INIT_THRESHOLD) next_thresh = NW_GC_INIT_THRESHOLD;
     if (next_thresh > vm->gc_space_size) next_thresh = vm->gc_space_size;
     vm->gc_threshold = next_thresh;
+
+    /* Retain a modest working set in the inactive semispace during active execution so
+     * back-to-back GC flips do not thrash madvise/mprotect/page-faults; nw_vm_trim_idle
+     * reclaims the entire inactive semispace once the VM becomes idle. */
+#if UINTPTR_MAX <= 0xFFFFFFFFu
+    uint32_t retain_floor = 4u * 1024u * 1024u;
+#else
+    uint32_t retain_floor = 8u * 1024u * 1024u;
+#endif
+    uint32_t retain = next_thresh > retain_floor ? next_thresh : retain_floor;
+    retain = (retain + NW_GC_COMMIT_CHUNK - 1u) & ~(NW_GC_COMMIT_CHUNK - 1u);
+    if (retain > vm->gc_space_size) retain = vm->gc_space_size;
+    if (vm->gc_committed[from_half] > retain) {
+        nw_vmem_decommit(vm->gc_base + from_base + retain, vm->gc_committed[from_half] - retain);
+        vm->gc_committed[from_half] = retain;
+    }
 
     uint32_t target_limit = next_thresh;
     if (vm->gc_committed[to_half] < target_limit) target_limit = vm->gc_committed[to_half];
@@ -331,7 +344,7 @@ uint32_t nw_gc_alloc_slow(
         nw_vm_trap(vm, NW_TRAP_OOM);
     }
     if (used + size_bytes > vm->gc_threshold) {
-        uint32_t nt = used + size_bytes + 256u * 1024u;
+        uint32_t nt = used + size_bytes + 1024u * 1024u;
         if (nt > vm->gc_space_size) nt = vm->gc_space_size;
         vm->gc_threshold = nt;
     }
@@ -441,6 +454,11 @@ void nw_vm_trim_idle(NwVM *vm, int evict_jit) {
     uint32_t used = vm->gc_bump - base_off;
     uint32_t keep = (uint32_t)(((size_t)used + page - 1u) & ~(page - 1u));
     if (keep < page) keep = (uint32_t)page;
+    uint32_t idle_half = half ^ 1u;
+    if (vm->gc_committed[idle_half] > 0) {
+        nw_vmem_decommit(vm->gc_base + idle_half * vm->gc_space_size, vm->gc_committed[idle_half]);
+        vm->gc_committed[idle_half] = 0;
+    }
     if (vm->gc_committed[half] > keep) {
         nw_vmem_dontneed(vm->gc_base + base_off + keep, vm->gc_committed[half] - keep);
     }

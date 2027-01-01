@@ -324,8 +324,78 @@ uint64_t nw_hlp_i64_trunc_sat_f64_u(uint64_t x) {
     return (isnan(d) || d <= 0.0) ? 0 : (d >= 18446744073709551616.0 ? UINT64_MAX : (uint64_t)d);
 }
 
+uint32_t nw_hlp_f32_convert_i64_s(int64_t x)  { return f32_to_u32((float)x); }
 uint32_t nw_hlp_f32_convert_i64_u(uint64_t x) { return f32_to_u32((float)x); }
+uint64_t nw_hlp_f64_convert_i64_s(int64_t x)  { return f64_to_u64((double)x); }
 uint64_t nw_hlp_f64_convert_i64_u(uint64_t x) { return f64_to_u64((double)x); }
+
+int32_t nw_hlp_i32_div_s(NwVM *vm, int32_t a, int32_t b) {
+    if (b == 0) nw_vm_trap(vm, NW_TRAP_DIV_ZERO);
+    if (a == INT32_MIN && b == -1) nw_vm_trap(vm, NW_TRAP_INT_OVERFLOW);
+    return a / b;
+}
+
+uint32_t nw_hlp_i32_div_u(NwVM *vm, uint32_t a, uint32_t b) {
+    if (b == 0u) nw_vm_trap(vm, NW_TRAP_DIV_ZERO);
+    return a / b;
+}
+
+int32_t nw_hlp_i32_rem_s(NwVM *vm, int32_t a, int32_t b) {
+    if (b == 0) nw_vm_trap(vm, NW_TRAP_DIV_ZERO);
+    if (a == INT32_MIN && b == -1) return 0;
+    return a % b;
+}
+
+uint32_t nw_hlp_i32_rem_u(NwVM *vm, uint32_t a, uint32_t b) {
+    if (b == 0u) nw_vm_trap(vm, NW_TRAP_DIV_ZERO);
+    return a % b;
+}
+
+int64_t nw_hlp_i64_div_s(int64_t a, int64_t b, NwVM *vm) {
+    if (b == 0) nw_vm_trap(vm, NW_TRAP_DIV_ZERO);
+    if (a == INT64_MIN && b == -1) nw_vm_trap(vm, NW_TRAP_INT_OVERFLOW);
+    return a / b;
+}
+
+uint64_t nw_hlp_i64_div_u(uint64_t a, uint64_t b, NwVM *vm) {
+    if (b == 0ULL) nw_vm_trap(vm, NW_TRAP_DIV_ZERO);
+    return a / b;
+}
+
+int64_t nw_hlp_i64_rem_s(int64_t a, int64_t b, NwVM *vm) {
+    if (b == 0) nw_vm_trap(vm, NW_TRAP_DIV_ZERO);
+    if (a == INT64_MIN && b == -1) return 0;
+    return a % b;
+}
+
+uint64_t nw_hlp_i64_rem_u(uint64_t a, uint64_t b, NwVM *vm) {
+    if (b == 0ULL) nw_vm_trap(vm, NW_TRAP_DIV_ZERO);
+    return a % b;
+}
+
+uint64_t nw_hlp_i64_shl(uint64_t a, uint64_t b) {
+    return a << (b & 63u);
+}
+
+int64_t nw_hlp_i64_shr_s(int64_t a, uint64_t b) {
+    uint32_t s = (uint32_t)(b & 63u);
+    if (s == 0u) return a;
+    return a < 0 ? (int64_t)(~((~(uint64_t)a) >> s)) : (int64_t)((uint64_t)a >> s);
+}
+
+uint64_t nw_hlp_i64_shr_u(uint64_t a, uint64_t b) {
+    return a >> (b & 63u);
+}
+
+uint64_t nw_hlp_i64_rotl(uint64_t a, uint64_t b) {
+    uint32_t s = (uint32_t)(b & 63u);
+    return s == 0u ? a : ((a << s) | (a >> (64u - s)));
+}
+
+uint64_t nw_hlp_i64_rotr(uint64_t a, uint64_t b) {
+    uint32_t s = (uint32_t)(b & 63u);
+    return s == 0u ? a : ((a >> s) | (a << (64u - s)));
+}
 
 void nw_hlp_mem_copy(NwVM *vm, uint32_t dst, uint32_t src, uint32_t len) {
     if (!vm->has_memory || (uint64_t)dst + len > vm->mem_size || (uint64_t)src + len > vm->mem_size) {

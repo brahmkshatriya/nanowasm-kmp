@@ -13,23 +13,60 @@
 #define NW_BACKEND_INTERP 1
 #define NW_BACKEND_X64    0
 #define NW_BACKEND_ARM64  0
+#define NW_BACKEND_ARM32  0
+#define NW_BACKEND_X86    0
+#define NW_BACKEND_RV64   0
 #elif defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
 /* iOS / iOS Simulator forbid dynamic PROT_EXEC JIT pages; always use portable interpreter. */
 #define NW_BACKEND_INTERP 1
 #define NW_BACKEND_X64    0
 #define NW_BACKEND_ARM64  0
+#define NW_BACKEND_ARM32  0
+#define NW_BACKEND_X86    0
+#define NW_BACKEND_RV64   0
 #elif defined(__x86_64__) || defined(_M_X64)
 #define NW_BACKEND_INTERP 0
 #define NW_BACKEND_X64    1
 #define NW_BACKEND_ARM64  0
+#define NW_BACKEND_ARM32  0
+#define NW_BACKEND_X86    0
+#define NW_BACKEND_RV64   0
 #elif defined(__aarch64__) || defined(_M_ARM64)
 #define NW_BACKEND_INTERP 0
 #define NW_BACKEND_X64    0
 #define NW_BACKEND_ARM64  1
+#define NW_BACKEND_ARM32  0
+#define NW_BACKEND_X86    0
+#define NW_BACKEND_RV64   0
+#elif defined(__arm__) && defined(__ARM_ARCH_ISA_ARM) && defined(__ARM_FP) && ((__ARM_FP & 0xC) == 0xC) && \
+    (defined(__ARM_ARCH_7A__) || defined(__ARM_ARCH_7__) || (defined(__ARM_ARCH) && __ARM_ARCH >= 7))
+#define NW_BACKEND_INTERP 0
+#define NW_BACKEND_X64    0
+#define NW_BACKEND_ARM64  0
+#define NW_BACKEND_ARM32  1
+#define NW_BACKEND_X86    0
+#define NW_BACKEND_RV64   0
+#elif (defined(__i386__) || defined(_M_IX86)) && defined(__SSE2__)
+#define NW_BACKEND_INTERP 0
+#define NW_BACKEND_X64    0
+#define NW_BACKEND_ARM64  0
+#define NW_BACKEND_ARM32  0
+#define NW_BACKEND_X86    1
+#define NW_BACKEND_RV64   0
+#elif defined(__riscv) && (__riscv_xlen == 64) && defined(__riscv_m) && defined(__riscv_f) && defined(__riscv_d)
+#define NW_BACKEND_INTERP 0
+#define NW_BACKEND_X64    0
+#define NW_BACKEND_ARM64  0
+#define NW_BACKEND_ARM32  0
+#define NW_BACKEND_X86    0
+#define NW_BACKEND_RV64   1
 #else
 #define NW_BACKEND_INTERP 1
 #define NW_BACKEND_X64    0
 #define NW_BACKEND_ARM64  0
+#define NW_BACKEND_ARM32  0
+#define NW_BACKEND_X86    0
+#define NW_BACKEND_RV64   0
 #endif
 
 #if defined(_WIN32)

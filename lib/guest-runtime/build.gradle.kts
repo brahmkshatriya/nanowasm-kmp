@@ -8,7 +8,7 @@ plugins {
 group = property("GROUP").toString()
 version = providers.gradleProperty("VERSION")
     .orElse(providers.environmentVariable("NANOWASM_KMP_VERSION"))
-    .orElse("0.1.4")
+    .orElse("0.1.5")
     .get()
 
 kotlin {
