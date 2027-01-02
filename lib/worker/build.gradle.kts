@@ -10,7 +10,7 @@ plugins {
 group = property("GROUP").toString()
 version = providers.gradleProperty("VERSION")
     .orElse(providers.environmentVariable("NANOWASM_KMP_VERSION"))
-    .orElse("0.1.6")
+    .orElse("0.1.7")
     .get()
 
 val nanowasmBash = providers.environmentVariable("NANOWASM_BASH").orElse("bash")
