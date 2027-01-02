@@ -21,6 +21,7 @@ import kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
 import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
 import kotlin.coroutines.resume
 import kotlin.coroutines.startCoroutine
+import kotlin.time.TimeSource
 import kotlin.wasm.ExperimentalWasmInterop
 import kotlin.wasm.WasmExport
 import kotlin.wasm.unsafe.Pointer
@@ -578,7 +579,8 @@ class NanoWasmExtensionCall(
     private class ExtensionDispatcher : CoroutineDispatcher(), Delay {
         private val ready = ArrayDeque<Runnable>()
         private val scheduled = mutableListOf<ScheduledTask>()
-        private var virtualTimeMillis = 0L
+        private var syntheticTimeMillis = 0L
+        private var monotonicOrigin = TimeSource.Monotonic.markNow()
 
         override fun dispatch(context: CoroutineContext, block: Runnable) {
             ready.addLast(block)
@@ -597,7 +599,8 @@ class NanoWasmExtensionCall(
         fun reset() {
             ready.clear()
             scheduled.clear()
-            virtualTimeMillis = 0L
+            syntheticTimeMillis = 0L
+            monotonicOrigin = TimeSource.Monotonic.markNow()
         }
 
         fun runReady() {
@@ -615,10 +618,11 @@ class NanoWasmExtensionCall(
 
         fun advance(elapsedMillis: Int) {
             val safeElapsed = elapsedMillis.coerceAtLeast(0).toLong()
-            virtualTimeMillis = addMillisSaturated(virtualTimeMillis, safeElapsed)
+            syntheticTimeMillis = addMillisSaturated(syntheticTimeMillis, safeElapsed)
+            val now = currentTimeMillis()
             if (scheduled.isNotEmpty()) {
-                val due = scheduled.filter { !it.disposed && it.dueAtMillis <= virtualTimeMillis }
-                scheduled.removeAll { it.disposed || it.dueAtMillis <= virtualTimeMillis }
+                val due = scheduled.filter { !it.disposed && it.dueAtMillis <= now }
+                scheduled.removeAll { it.disposed || it.dueAtMillis <= now }
                 due.forEach { task -> if (!task.disposed) task.action() }
             }
         }
@@ -627,12 +631,18 @@ class NanoWasmExtensionCall(
             if (ready.isNotEmpty()) return 0
             scheduled.removeAll { it.disposed }
             val dueAt = scheduled.minOfOrNull { it.dueAtMillis } ?: return -1
-            return (dueAt - virtualTimeMillis).coerceAtLeast(0L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            val now = currentTimeMillis()
+            return (dueAt - now).coerceAtLeast(0L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        }
+
+        private fun currentTimeMillis(): Long {
+            val realElapsed = monotonicOrigin.elapsedNow().inWholeMilliseconds.coerceAtLeast(0L)
+            return if (realElapsed > syntheticTimeMillis) realElapsed else syntheticTimeMillis
         }
 
         private fun schedule(delayMillis: Long, action: () -> Unit): ScheduledTask {
             val safeDelay = delayMillis.coerceAtLeast(0L)
-            return ScheduledTask(addMillisSaturated(virtualTimeMillis, safeDelay), action).also(scheduled::add)
+            return ScheduledTask(addMillisSaturated(currentTimeMillis(), safeDelay), action).also(scheduled::add)
         }
 
         private fun addMillisSaturated(base: Long, delta: Long): Long =

@@ -389,10 +389,13 @@ private class MultiplexedExtensionSession private constructor(
         val deferred = CompletableDeferred<ByteArray>()
         var callId = 0
         var immediate: Result<ByteArray>? = null
+        var preFinished: List<Pair<CompletableDeferred<ByteArray>, Result<ByteArray>>> = emptyList()
         var otherFinished: List<Pair<CompletableDeferred<ByteArray>, Result<ByteArray>>> = emptyList()
         withContext(NonCancellable) {
             vmLock.withLock {
                 check(!closed) { "NanoWasm extension transport is closed" }
+                val hadActiveCalls = activeCalls.isNotEmpty()
+                preFinished = syncClockBeforeMuxStartLocked(hadActiveCalls)
                 val opened = openAndStageArgumentsLocked(arguments)
                 callId = opened
                 try {
@@ -400,9 +403,7 @@ private class MultiplexedExtensionSession private constructor(
                     if (state != ExtensionProtocol.PENDING) {
                         immediate = collectAndCloseLocked(opened, state)
                     } else {
-                        activeCalls[opened] = deferred
-                        ensurePumpRunningLocked()
-                        signalPumpWake()
+                        registerPendingMuxCallLocked(opened, deferred, hadActiveCalls)
                     }
                     otherFinished = drainOtherFinishedCallsLocked()
                 } catch (failure: Throwable) {
@@ -411,6 +412,7 @@ private class MultiplexedExtensionSession private constructor(
                 }
             }
         }
+        completeFinishedCalls(preFinished)
         completeFinishedCalls(otherFinished)
         immediate?.let { return it.getOrThrow() }
 
@@ -555,6 +557,33 @@ private class MultiplexedExtensionSession private constructor(
             muxClose(callId, 0)
         } catch (_: Throwable) {
         }
+    }
+
+    private suspend fun syncClockBeforeMuxStartLocked(
+        hadActiveCalls: Boolean,
+    ): List<Pair<CompletableDeferred<ByteArray>, Result<ByteArray>>> {
+        val pendingElapsed = lastPollMark.elapsedNow().inWholeMilliseconds
+            .coerceIn(0L, Int.MAX_VALUE.toLong())
+            .toInt()
+        lastPollMark = TimeSource.Monotonic.markNow()
+        if (pendingElapsed > 0 && (hadActiveCalls || muxNextWakeMillis(0, 0) >= 0)) {
+            muxPoll.invokeAsync(pendingElapsed, 0)
+            return drainOtherFinishedCallsLocked()
+        }
+        return emptyList()
+    }
+
+    private fun registerPendingMuxCallLocked(
+        callId: Int,
+        deferred: CompletableDeferred<ByteArray>,
+        hadActiveCalls: Boolean,
+    ) {
+        if (!hadActiveCalls) {
+            lastPollMark = TimeSource.Monotonic.markNow()
+        }
+        activeCalls[callId] = deferred
+        ensurePumpRunningLocked()
+        signalPumpWake()
     }
 
     private fun ensurePumpRunningLocked() {
